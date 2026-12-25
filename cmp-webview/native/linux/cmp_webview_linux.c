@@ -17,6 +17,7 @@ struct cmp_webview {
     cmp_nav_cb nav_cb;
     void *user;
     unsigned long parent_xid;
+    int attached;
 };
 
 static pthread_once_t gtk_once = PTHREAD_ONCE_INIT;
@@ -119,6 +120,55 @@ static void ensure_gtk(void) {
     pthread_once(&gtk_once, start_gtk);
 }
 
+/*
+ * GTK is not thread-safe: every GTK/WebKit call must run on the thread that owns the
+ * GTK main loop. JNI entry points arrive on JVM threads (AWT EDT, Compose threads), so
+ * widget creation and destruction are dispatched to the GTK thread and waited for.
+ * Other operations are dispatched asynchronously with g_idle_add.
+ */
+typedef struct {
+    void (*fn)(void *);
+    void *data;
+    int done;
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+} SyncCall;
+
+static gboolean run_sync_call(gpointer data) {
+    SyncCall *call = (SyncCall *)data;
+    call->fn(call->data);
+    pthread_mutex_lock(&call->mutex);
+    call->done = 1;
+    pthread_cond_signal(&call->cond);
+    pthread_mutex_unlock(&call->mutex);
+    return FALSE;
+}
+
+static int on_gtk_thread(void) {
+    return pthread_equal(pthread_self(), gtk_thread);
+}
+
+static void run_on_gtk_thread_sync(void (*fn)(void *), void *data) {
+    if (on_gtk_thread()) {
+        fn(data);
+        return;
+    }
+    SyncCall call;
+    call.fn = fn;
+    call.data = data;
+    call.done = 0;
+    pthread_mutex_init(&call.mutex, NULL);
+    pthread_cond_init(&call.cond, NULL);
+    g_idle_add(run_sync_call, &call);
+    pthread_mutex_lock(&call.mutex);
+    while (!call.done) {
+        pthread_cond_wait(&call.cond, &call.mutex);
+    }
+    pthread_mutex_unlock(&call.mutex);
+    pthread_mutex_destroy(&call.mutex);
+    pthread_cond_destroy(&call.cond);
+}
+
 typedef struct {
     cmp_webview *view;
     char *a;
@@ -202,24 +252,72 @@ static gboolean idle_simple(gpointer data) {
 
 static gboolean idle_resize(gpointer data) {
     IdleCall *call = data;
-    gtk_widget_set_size_request(call->view->web_view, call->width, call->height);
-    gtk_window_resize(GTK_WINDOW(call->view->window), call->width, call->height);
+    cmp_webview *view = call->view;
+    if (call->width > 0 && call->height > 0) {
+        gtk_window_resize(GTK_WINDOW(view->window), call->width, call->height);
+        GdkWindow *gdk_window = gtk_widget_get_window(view->window);
+        if (gdk_window) {
+            gdk_window_move_resize(gdk_window, 0, 0, call->width, call->height);
+        }
+    }
     free(call);
     return FALSE;
+}
+
+static Display *view_xdisplay(cmp_webview *view) {
+    GdkWindow *gdk_window = gtk_widget_get_window(view->window);
+    if (!gdk_window) return NULL;
+    GdkDisplay *gdk_display = gdk_window_get_display(gdk_window);
+    if (!GDK_IS_X11_DISPLAY(gdk_display)) return NULL;
+    return gdk_x11_display_get_xdisplay(gdk_display);
+}
+
+/* Resize the embedded X11 window so it exactly fills its AWT parent. */
+static void fit_to_parent(cmp_webview *view) {
+    if (!view->parent_xid) return;
+    Display *display = view_xdisplay(view);
+    if (!display) return;
+    XWindowAttributes attrs;
+    if (!XGetWindowAttributes(display, (Window)view->parent_xid, &attrs)) return;
+    if (attrs.width <= 0 || attrs.height <= 0) return;
+    GdkWindow *gdk_window = gtk_widget_get_window(view->window);
+    gtk_widget_set_size_request(view->window, attrs.width, attrs.height);
+    gtk_window_resize(GTK_WINDOW(view->window), attrs.width, attrs.height);
+    if (gdk_window) {
+        gdk_window_move_resize(gdk_window, 0, 0, attrs.width, attrs.height);
+    }
+    XMoveResizeWindow(display, gdk_x11_window_get_xid(gdk_window), 0, 0,
+                      (unsigned int)attrs.width, (unsigned int)attrs.height);
 }
 
 static gboolean idle_attach(gpointer data) {
     IdleCall *call = data;
     cmp_webview *view = call->view;
     view->parent_xid = call->xid;
-    gtk_widget_show_all(view->window);
+    view->attached = 1;
+
+    /*
+     * The GTK window is a temporary toplevel until it is reparented into the AWT canvas.
+     * Mark it override-redirect *before* it is mapped so the window manager never frames
+     * it (a WM frame would become the parent and defeat XReparentWindow into the canvas).
+     */
+    gtk_widget_realize(view->window);
     GdkWindow *gdk_window = gtk_widget_get_window(view->window);
+    if (gdk_window) {
+        gdk_window_set_override_redirect(gdk_window, TRUE);
+    }
+    fit_to_parent(view);
+    gtk_widget_show_all(view->window);
+    gdk_window = gtk_widget_get_window(view->window);
     if (gdk_window && call->xid) {
-        Display *display = gdk_x11_display_get_xdisplay(gdk_window_get_display(gdk_window));
-        Window child = gdk_x11_window_get_xid(gdk_window);
-        XReparentWindow(display, child, (Window)call->xid, 0, 0);
-        XMapWindow(display, child);
-        XFlush(display);
+        Display *display = view_xdisplay(view);
+        if (display) {
+            Window child = gdk_x11_window_get_xid(gdk_window);
+            XReparentWindow(display, child, (Window)call->xid, 0, 0);
+            fit_to_parent(view);
+            XMapRaised(display, child);
+            XFlush(display);
+        }
     }
     free(call);
     return FALSE;
@@ -227,7 +325,9 @@ static gboolean idle_attach(gpointer data) {
 
 static gboolean idle_detach(gpointer data) {
     IdleCall *call = data;
-    gtk_widget_hide(call->view->window);
+    cmp_webview *view = call->view;
+    view->attached = 0;
+    gtk_widget_hide(view->window);
     free(call);
     return FALSE;
 }
@@ -262,30 +362,56 @@ static gboolean idle_remove_handler(gpointer data) {
     return FALSE;
 }
 
-cmp_webview *cmp_webview_create(cmp_event_cb cb, void *user) {
-    ensure_gtk();
+typedef struct {
+    cmp_event_cb cb;
+    void *user;
+    cmp_webview *result;
+} CreateArgs;
+
+static void create_on_gtk_thread(void *data) {
+    CreateArgs *args = (CreateArgs *)data;
     cmp_webview *view = calloc(1, sizeof(cmp_webview));
-    view->cb = cb;
-    view->user = user;
+    view->cb = args->cb;
+    view->user = args->user;
     view->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_decorated(GTK_WINDOW(view->window), FALSE);
+    gtk_window_set_type_hint(GTK_WINDOW(view->window), GDK_WINDOW_TYPE_HINT_UTILITY);
     view->web_view = webkit_web_view_new();
     gtk_container_add(GTK_CONTAINER(view->window), view->web_view);
     g_signal_connect(view->web_view, "load-changed", G_CALLBACK(on_load_changed), view);
     g_signal_connect(view->web_view, "load-failed", G_CALLBACK(on_load_failed), view);
     g_signal_connect(view->web_view, "decide-policy", G_CALLBACK(on_decide_policy), view);
     gtk_widget_realize(view->window);
-    return view;
+    GdkWindow *gdk_window = gtk_widget_get_window(view->window);
+    if (gdk_window) {
+        /* Keep the window manager from managing this window once it is mapped. */
+        gdk_window_set_override_redirect(gdk_window, TRUE);
+    }
+    args->result = view;
+}
+
+cmp_webview *cmp_webview_create(cmp_event_cb cb, void *user) {
+    ensure_gtk();
+    CreateArgs args = { cb, user, NULL };
+    run_on_gtk_thread_sync(create_on_gtk_thread, &args);
+    return args.result;
 }
 
 void cmp_webview_set_nav_handler(cmp_webview *view, cmp_nav_cb cb) {
     if (view) view->nav_cb = cb;
 }
 
-void cmp_webview_destroy(cmp_webview *view) {
-    if (!view) return;
+static gboolean idle_destroy(gpointer data) {
+    cmp_webview *view = (cmp_webview *)data;
     gtk_widget_destroy(view->window);
     free(view);
+    return FALSE;
+}
+
+void cmp_webview_destroy(cmp_webview *view) {
+    if (!view) return;
+    /* Destroy asynchronously on the GTK thread; the caller never touches view again. */
+    g_idle_add(idle_destroy, view);
 }
 
 void cmp_webview_load_url(cmp_webview *view, const char *url, const char *headers) {
@@ -361,10 +487,31 @@ void cmp_webview_attach_x11(cmp_webview *view, unsigned long parent_xid) {
     g_idle_add(idle_attach, call);
 }
 
+/*
+ * Detach synchronously. The native window is a child of the AWT canvas; if the canvas is
+ * destroyed (for example when its SwingPanel leaves composition during a tab switch) X11
+ * destroys all of its children, including this WebView. Reparenting it back to the root and
+ * hiding it before returning guarantees it survives the canvas destruction and can be
+ * re-attached to the next surface.
+ */
+static void detach_on_gtk_thread(void *data) {
+    cmp_webview *view = (cmp_webview *)data;
+    view->attached = 0;
+    GdkWindow *gdk_window = gtk_widget_get_window(view->window);
+    Display *display = view_xdisplay(view);
+    if (gdk_window && display) {
+        Window child = gdk_x11_window_get_xid(gdk_window);
+        XUnmapWindow(display, child);
+        XReparentWindow(display, child, DefaultRootWindow(display), 0, 0);
+        XSync(display, False);
+    }
+    view->parent_xid = 0;
+    gtk_widget_hide(view->window);
+}
+
 void cmp_webview_detach(cmp_webview *view) {
-    IdleCall *call = calloc(1, sizeof(IdleCall));
-    call->view = view;
-    g_idle_add(idle_detach, call);
+    if (!view) return;
+    run_on_gtk_thread_sync(detach_on_gtk_thread, view);
 }
 
 void cmp_webview_resize(cmp_webview *view, int width, int height) {

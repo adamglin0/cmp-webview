@@ -1,6 +1,8 @@
 package dev.cmpwebview
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.HtmlElementView
@@ -27,21 +29,32 @@ fun WebSurface(
     modifier: Modifier = Modifier,
     bridgeUpdate: (WebIFrameBridge) -> Unit = {},
 ) {
-    val token = WebSurfaceBinding(content)
-    val engine = content.engine as WebIFrameEngine
-    HtmlElementView(
-        factory = {
-            engine.iframe.parentElement?.removeChild(engine.iframe)
-            engine.iframe
-        },
-        modifier = modifier,
-        update = {
-            bridgeUpdate(engine.bridge)
-        },
-        onRelease = {
-            if (content.ownsSurface(token) || content.isClosed || !content.isPresented) {
+    // HtmlElementView creates its element once, in [factory]. Keying on [content] makes a surface
+    // that starts presenting a different session (for example a tab switch) release the previous
+    // element and mount the new session's iframe.
+    key(content) {
+        val token = WebSurfaceBinding(content)
+        val engine = content.engine as WebIFrameEngine
+        val mountId = remember { engine.beginMount() }
+        HtmlElementView(
+            factory = {
+                // Moving the retained iframe between containers keeps its document alive.
                 engine.iframe.parentElement?.removeChild(engine.iframe)
-            }
-        },
-    )
+                engine.iframe
+            },
+            modifier = modifier,
+            update = {
+                bridgeUpdate(engine.bridge)
+            },
+            onRelease = {
+                // Only the newest mount may remove the iframe. When the session moves to another
+                // surface, that surface mounts it first; this older release must leave it there.
+                if (engine.isActiveMount(mountId) &&
+                    (content.ownsSurface(token) || content.isClosed || !content.isPresented)
+                ) {
+                    engine.unmountIFrame()
+                }
+            },
+        )
+    }
 }
