@@ -75,6 +75,12 @@ internal class NativeWebViewHost(
                 engine.attach(this@NativeWebViewHost)
                 syncNativeBounds()
             }
+
+            override fun componentHidden(e: ComponentEvent) {
+                if (engine.isAttachedTo(this@NativeWebViewHost)) {
+                    engine.setBounds(0, 0, 0, 0)
+                }
+            }
         })
         addHierarchyBoundsListener(object : HierarchyBoundsAdapter() {
             override fun ancestorMoved(e: HierarchyEvent) {

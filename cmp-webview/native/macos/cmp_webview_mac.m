@@ -147,10 +147,10 @@ static void observe_host_frame(cmp_webview *view, NSView *hostView) {
     id observer = [[NSNotificationCenter defaultCenter]
         addObserverForName:NSViewFrameDidChangeNotification
                     object:hostView
-                     queue:nil
+                     queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification *note) {
                     (void)note;
-                    apply_frame(owner);
+                    if (owner->attached) apply_frame(owner);
                 }];
     view->frameObserver = (void *)CFBridgingRetain(observer);
 }
@@ -468,11 +468,16 @@ void cmp_webview_attach_macos(cmp_webview *view, void *host, int host_is_awt, in
         view->hostView = (void *)CFBridgingRetain(hostView);
         view->host_is_awt = host_is_awt;
         view->attached = 1;
-        /* dsi->bounds may be in AWTView points; Kotlin immediately follows up with setBounds. */
-        view->last_x = x;
-        view->last_y = y;
-        view->last_w = w;
-        view->last_h = h;
+        /* dsi->bounds on macOS AWT can be the full AWTView size. Keep the WKWebView hidden
+         * until Kotlin's immediate syncBounds call supplies exact rootPane-relative bounds. */
+        (void)x;
+        (void)y;
+        (void)w;
+        (void)h;
+        view->last_x = 0;
+        view->last_y = 0;
+        view->last_w = 0;
+        view->last_h = 0;
         [hostView setWantsLayer:YES];
         [webView removeFromSuperview];
         [hostView addSubview:webView];
