@@ -26,7 +26,7 @@ jobs:
       - name: Set up JDK 21
         uses: actions/setup-java@v6
         with:
-          distribution: temurin
+          distribution: corretto
           java-version: "21"
 
       - name: Install Linux WebView build dependencies
@@ -58,7 +58,7 @@ jobs:
       - name: Set up JDK 21
         uses: actions/setup-java@v6
         with:
-          distribution: temurin
+          distribution: corretto
           java-version: "21"
 
       - name: Build macOS native shims
@@ -93,7 +93,7 @@ jobs:
       - name: Set up JDK 21
         uses: actions/setup-java@v6
         with:
-          distribution: temurin
+          distribution: corretto
           java-version: "21"
 
       - name: Set up MSVC
@@ -110,7 +110,7 @@ jobs:
           mkdir -p "${SDK}"
           curl -fsSL -o "${ROOT}/webview2.nupkg" \
             "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/${VERSION}"
-          tar -xf "${ROOT}/webview2.nupkg" -C "${SDK}"
+          unzip -qo "${ROOT}/webview2.nupkg" -d "${SDK}"
           test -f "${SDK}/build/native/include/WebView2.h"
           echo "WEBVIEW2_SDK=$(pwd)/${SDK}" >> "${GITHUB_ENV}"
 
@@ -159,7 +159,7 @@ jobs:
       - name: Set up JDK 21
         uses: actions/setup-java@v6
         with:
-          distribution: temurin
+          distribution: corretto
           java-version: "21"
 
       - name: Configure Android SDK
