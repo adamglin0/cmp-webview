@@ -68,6 +68,8 @@ dev.cmpwebview:cmp-webview:0.1.1
 
 KMP consumers resolve the root module; Gradle metadata selects the Android, desktop, iOS, JS, or Wasm artifact.
 
+This library publishes with Kotlin 2.5.0's Kotlin Archive (KAR) format (`kotlin.publicationFormat=KOTLIN_ARCHIVE` in `gradle.properties`). JS, Wasm, and iOS artifacts are packed into a single `cmp-webview-<version>.kar.xz` file on the root publication. Desktop (JVM) and Android stay as separate publications (`cmp-webview-desktop` JAR and `cmp-webview-android` AAR). Consuming the KAR artifacts requires Kotlin 2.5 or newer.
+
 GitHub Packages:
 
 ```kotlin
