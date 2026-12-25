@@ -147,6 +147,18 @@ jobs:
       - name: Check out sources
         uses: actions/checkout@v7
 
+      - name: Expose Homebrew tools on PATH
+        shell: bash
+        run: |
+          # Non-interactive self-hosted runner shells often omit Homebrew.
+          # GITHUB_PATH prepends each entry, so add /usr/local/bin first.
+          if [ -d /usr/local/bin ]; then
+            echo "/usr/local/bin" >> "${GITHUB_PATH}"
+          fi
+          if [ -d /opt/homebrew/bin ]; then
+            echo "/opt/homebrew/bin" >> "${GITHUB_PATH}"
+          fi
+
       - name: Resolve release version
         id: meta
         shell: bash
@@ -167,18 +179,41 @@ jobs:
           java-version: "21"
 
       - name: Configure Android SDK
+        id: android_sdk
         shell: bash
         run: |
-          if [ -z "${ANDROID_HOME:-}" ] && [ -d "${HOME}/Library/Android/sdk" ]; then
-            echo "ANDROID_HOME=${HOME}/Library/Android/sdk" >> "${GITHUB_ENV}"
-            echo "ANDROID_SDK_ROOT=${HOME}/Library/Android/sdk" >> "${GITHUB_ENV}"
+          sdk=""
+          if [ -n "${ANDROID_HOME:-}" ] && [ -d "${ANDROID_HOME}" ]; then
+            sdk="${ANDROID_HOME}"
+          else
+            for candidate in \
+              "${HOME}/Library/Android/sdk" \
+              "${HOME}/Android/Sdk" \
+              "/opt/homebrew/share/android-commandlinetools" \
+              "/usr/local/lib/android/sdk"
+            do
+              if [ -d "${candidate}" ]; then
+                sdk="${candidate}"
+                break
+              fi
+            done
           fi
-          if [ -z "${ANDROID_HOME:-}" ] && [ -d "/usr/local/lib/android/sdk" ]; then
-            echo "ANDROID_HOME=/usr/local/lib/android/sdk" >> "${GITHUB_ENV}"
-            echo "ANDROID_SDK_ROOT=/usr/local/lib/android/sdk" >> "${GITHUB_ENV}"
+          if [ -n "${sdk}" ]; then
+            echo "ANDROID_HOME=${sdk}" >> "${GITHUB_ENV}"
+            echo "ANDROID_SDK_ROOT=${sdk}" >> "${GITHUB_ENV}"
+            echo "found=true" >> "${GITHUB_OUTPUT}"
+            echo "Using Android SDK at ${sdk}"
+          else
+            echo "found=false" >> "${GITHUB_OUTPUT}"
+            echo "No preinstalled Android SDK found"
           fi
-          echo "ANDROID_HOME=${ANDROID_HOME:-unset}"
-          test -n "${ANDROID_HOME:-}" || test -d "${HOME}/Library/Android/sdk" || test -d "/usr/local/lib/android/sdk"
+
+      - name: Set up Android SDK
+        if: steps.android_sdk.outputs.found != 'true'
+        uses: android-actions/setup-android@v3
+        with:
+          accept-android-sdk-licenses: true
+          packages: platform-tools
 
       - name: Download Linux native library
         uses: actions/download-artifact@v4
@@ -245,10 +280,26 @@ jobs:
           KAR="$(find build/repo -name "cmp-webview-${VERSION}.kar.xz" | head -n 1)"
           test -n "${KAR}"
           TMP="$(mktemp -d)"
-          xz -dc "${KAR}" > "${TMP}/cmp-webview.kar"
-          unzip -l "${TMP}/cmp-webview.kar" | tee "${TMP}/kar-list.txt"
-          grep -E "iosArm64|ios_arm64" "${TMP}/kar-list.txt"
-          grep -E "iosSimulatorArm64|ios_simulator_arm64" "${TMP}/kar-list.txt"
+          if command -v xz >/dev/null 2>&1; then
+            xz -dc "${KAR}" > "${TMP}/cmp-webview.kar"
+            unzip -l "${TMP}/cmp-webview.kar" | tee "${TMP}/kar-list.txt"
+            grep -E "iosArm64|ios_arm64" "${TMP}/kar-list.txt"
+            grep -E "iosSimulatorArm64|ios_simulator_arm64" "${TMP}/kar-list.txt"
+          else
+            python3 -c "$(cat <<'PY'
+          import lzma, zipfile, sys, re
+          kar = sys.argv[1]
+          with lzma.open(kar) as compressed:
+              with zipfile.ZipFile(compressed) as archive:
+                  names = archive.namelist()
+          print("\n".join(names))
+          listing = "\n".join(names)
+          missing = [pat for pat in ("iosArm64|ios_arm64", "iosSimulatorArm64|ios_simulator_arm64") if not re.search(pat, listing)]
+          if missing:
+              sys.exit("KAR is missing required iOS klibs: " + ", ".join(missing))
+          PY
+          )" "${KAR}"
+          fi
 
       - name: Archive the Maven repository
         shell: bash
@@ -261,14 +312,11 @@ jobs:
         run: ./gradlew :cmp-webview:publishAllPublicationsToGitHubPackagesRepository -Pcmpwebview.prebuiltNativesDir=cmp-webview/build/prebuilt-natives -Pcmpwebview.macosX64=true --stacktrace
 
       - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          VERSION="${{ steps.meta.outputs.version }}"
-          gh release create "${TAG}" \
-            --title "${TAG}" \
-            --generate-notes \
-            "cmp-webview-${VERSION}-maven-repo.tar.gz" \
-            "cmp-webview-${VERSION}-maven-repo.zip"
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            cmp-webview-${{ steps.meta.outputs.version }}-maven-repo.tar.gz
+            cmp-webview-${{ steps.meta.outputs.version }}-maven-repo.zip
