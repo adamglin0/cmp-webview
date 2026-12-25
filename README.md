@@ -63,7 +63,7 @@ When the installed System WebView APK is too old for `androidx.web`, the library
 ## Maven coordinates
 
 ```
-dev.cmpwebview:cmp-webview:0.1.0
+dev.cmpwebview:cmp-webview:0.1.1
 ```
 
 KMP consumers resolve the root module; Gradle metadata selects the Android, desktop, iOS, JS, or Wasm artifact.
@@ -92,7 +92,7 @@ Dependency:
 
 ```kotlin
 commonMain.dependencies {
-    implementation("dev.cmpwebview:cmp-webview:0.1.0")
+    implementation("dev.cmpwebview:cmp-webview:0.1.1")
 }
 ```
 

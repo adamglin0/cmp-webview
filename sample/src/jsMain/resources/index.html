@@ -3,6 +3,12 @@
 <head>
     <meta charset="UTF-8">
     <title>cmp-webview sample</title>
+    <style>
+        /* ComposeViewport sizes itself to the body; give the page the full browser viewport so
+           weighted children such as WebSurface receive the remaining height. */
+        html, body { height: 100%; margin: 0; padding: 0; }
+        body { overflow: hidden; }
+    </style>
 </head>
 <body></body>
 <script src="sample.js"></script>

@@ -22,6 +22,7 @@ internal class WebIFrameEngine(
 
     val iframe: HTMLIFrameElement = (document.createElement("iframe") as HTMLIFrameElement).apply {
         style.border = "none"
+        style.display = "block"
         style.width = "100%"
         style.height = "100%"
         setAttribute("title", "cmp-webview")
@@ -116,12 +117,36 @@ internal class WebIFrameEngine(
         jsHandlers.remove(name)
     }
 
-    override fun onSurfaceAttached(token: Any) {
+    private var mountCounter = 0
+    private var activeMount = 0
+
+    /**
+     * Registers a new [WebSurface] mount and returns its id. The newest mount owns the iframe;
+     * releases from older mounts must not remove it.
+     */
+    fun beginMount(): Int {
+        mountCounter += 1
+        activeMount = mountCounter
+        return activeMount
+    }
+
+    fun isActiveMount(mountId: Int): Boolean = mountId == activeMount
+
+    /** Removes the iframe from whatever container currently holds it. */
+    fun unmountIFrame() {
         iframe.parentElement?.removeChild(iframe)
     }
 
+    override fun onSurfaceAttached(token: Any) {
+        // Intentionally does not touch the DOM. [WebSurfaceBinding] claims the session after
+        // [HtmlElementView] has already inserted the iframe, so removing it here blanked the
+        // surface on the initial attach. Mount ownership is tracked with [beginMount].
+    }
+
     override fun onSurfaceDetached() {
-        iframe.parentElement?.removeChild(iframe)
+        // The surface that owned the session left and no replacement claimed it. The matching
+        // HtmlElementView release removes the iframe if this mount is still the active one;
+        // removing it here as well would race with a newer surface that has already mounted it.
     }
 
     override fun close() {

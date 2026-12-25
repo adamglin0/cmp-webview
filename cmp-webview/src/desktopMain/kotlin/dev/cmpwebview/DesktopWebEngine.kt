@@ -45,9 +45,25 @@ internal class DesktopWebEngine(
     }
 
     fun detach() {
-        NativeWebViewJni.nativeDetach(handle)
-        attachedComponent = null
+        detach(null)
     }
+
+    /**
+     * Detaches the native view, but only if [component] is the host it is currently attached to
+     * (or [component] is `null` for an unconditional detach).
+     *
+     * When a [WebContent] moves between surfaces, the new host can attach before the old host is
+     * disposed. The old host's disposal must not hide the view that the new host just attached.
+     */
+    fun detach(component: Component?) {
+        if (component != null && attachedComponent !== component) {
+            return
+        }
+        attachedComponent = null
+        NativeWebViewJni.nativeDetach(handle)
+    }
+
+    fun isAttachedTo(component: Component): Boolean = attachedComponent === component
 
     fun resize(width: Int, height: Int) {
         NativeWebViewJni.nativeResize(handle, width.coerceAtLeast(1), height.coerceAtLeast(1))
@@ -95,7 +111,9 @@ internal class DesktopWebEngine(
     override fun onSurfaceAttached(token: Any) {}
 
     override fun onSurfaceDetached() {
-        detach()
+        // Embedding is tied to the Swing host lifecycle: [NativeWebViewHost.removeNotify] detaches
+        // the native view when the host that currently holds it is disposed. Detaching here as well
+        // raced with a replacement host that had already attached the same session.
     }
 
     override fun close() {
