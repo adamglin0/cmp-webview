@@ -249,7 +249,7 @@ jobs:
           CMP_WEBVIEW_MAC_X64: "1"
         run: |
           ./gradlew \
-            -Pcmpwebview.prebuiltNativesDir=cmp-webview/build/prebuilt-natives \
+            -Pcmpwebview.prebuiltNativesDir="${{ github.workspace }}/cmp-webview/build/prebuilt-natives" \
             -Pcmpwebview.macosX64=true \
             :cmp-webview:compileKotlinDesktop \
             :cmp-webview:compileAndroidMain \
@@ -309,7 +309,7 @@ jobs:
           (cd build && zip -r "../cmp-webview-${VERSION}-maven-repo.zip" repo)
 
       - name: Publish to GitHub Packages
-        run: ./gradlew :cmp-webview:publishAllPublicationsToGitHubPackagesRepository -Pcmpwebview.prebuiltNativesDir=cmp-webview/build/prebuilt-natives -Pcmpwebview.macosX64=true --stacktrace
+        run: ./gradlew :cmp-webview:publishAllPublicationsToGitHubPackagesRepository -Pcmpwebview.prebuiltNativesDir="${{ github.workspace }}/cmp-webview/build/prebuilt-natives" -Pcmpwebview.macosX64=true --stacktrace
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

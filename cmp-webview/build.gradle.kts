@@ -11,7 +11,7 @@ plugins {
 }
 
 group = "dev.cmpwebview"
-version = "0.1.2"
+version = "0.1.3"
 
 kotlin {
     jvm("desktop")
@@ -108,7 +108,19 @@ fun resolveJavaHome(): String {
 fun resolvePrebuiltNativesDir(): File? {
     val fromProperty = (findProperty("cmpwebview.prebuiltNativesDir") as String?)?.trim().orEmpty()
     if (fromProperty.isNotEmpty()) {
-        return file(fromProperty)
+        val propertyFile = File(fromProperty)
+        if (propertyFile.isAbsolute) {
+            return propertyFile
+        }
+        val fromRoot = rootProject.file(fromProperty)
+        if (fromRoot.exists()) {
+            return fromRoot
+        }
+        val fromProject = file(fromProperty)
+        if (fromProject.exists()) {
+            return fromProject
+        }
+        return fromRoot
     }
     val fallback = defaultPrebuiltNativesDir.get().asFile
     return fallback.takeIf { it.isDirectory }
@@ -175,6 +187,7 @@ val copyDesktopNativeWebView = tasks.register<Copy>("copyDesktopNativeWebView") 
     duplicatesStrategy = DuplicatesStrategy.INCLUDE
     val prebuilt = resolvePrebuiltNativesDir()
     if (prebuilt != null) {
+        inputs.dir(prebuilt)
         val nestedNative = File(prebuilt, "native")
         from(if (nestedNative.isDirectory) nestedNative else prebuilt)
     }
