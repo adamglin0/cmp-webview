@@ -6,6 +6,7 @@
 #import <objc/runtime.h>
 #import <stdlib.h>
 #import <string.h>
+#import <math.h>
 
 #ifndef JAWT_MACOSX_USE_CALAYER
 #define JAWT_MACOSX_USE_CALAYER 0x80000000
@@ -32,6 +33,16 @@ struct cmp_webview {
     int last_w;
     int last_h;
     void *frameObserver; /* NSNotification observer, retained */
+    int underlay;
+    void *containerView; /* CmpUnderlayContainerView *, retained */
+    void *metalLayer;    /* CAMetalLayer *, retained */
+    void *keyMonitor;    /* NSEvent local monitor, retained */
+    int webview_focused;
+    int last_click_count;
+    int last_click_button;
+    double last_click_time;
+    int last_click_x;
+    int last_click_y;
 };
 
 static WKWebView *wv(cmp_webview *view) {
@@ -112,7 +123,122 @@ static NSString *handler_script(const char *name) {
             escaped];
 }
 
+static NSView *container_view(cmp_webview *view) {
+    return view ? (__bridge NSView *)view->containerView : nil;
+}
+
+static void install_key_monitor(cmp_webview *view);
+
+static CALayer *find_metal_layer(CALayer *layer) {
+    if (!layer) return nil;
+    if ([layer isKindOfClass:[CAMetalLayer class]]) return layer;
+    const char *cls = class_getName(object_getClass(layer));
+    if (cls && (strstr(cls, "Metal") != NULL || strstr(cls, "AWTMetal") != NULL)) {
+        return layer;
+    }
+    for (CALayer *child in layer.sublayers) {
+        CALayer *found = find_metal_layer(child);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static CALayer *metal_layer_for_host(NSView *host) {
+    if (!host) return nil;
+    CALayer *found = find_metal_layer(host.layer);
+    if (found) return found;
+    NSView *content = host.window.contentView;
+    if (content && content != host) {
+        found = find_metal_layer(content.layer);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static void make_metal_layer_transparent(CALayer *layer) {
+    if (!layer) return;
+    layer.opaque = NO;
+    if ([layer isKindOfClass:[CAMetalLayer class]]) {
+        CAMetalLayer *metal = (CAMetalLayer *)layer;
+        metal.opaque = NO;
+        CGFloat transparent[] = {0.0, 0.0, 0.0, 0.0};
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        CGColorRef clear = CGColorCreate(space, transparent);
+        metal.backgroundColor = clear;
+        CGColorRelease(clear);
+        CGColorSpaceRelease(space);
+    }
+}
+
+static void order_container_below_metal(cmp_webview *view) {
+    NSView *container = container_view(view);
+    NSView *host = host_view(view);
+    if (!container || !host) return;
+    CALayer *metal = view->metalLayer ? (__bridge CALayer *)view->metalLayer : metal_layer_for_host(host);
+    if (metal && !view->metalLayer) {
+        view->metalLayer = (void *)CFBridgingRetain(metal);
+    }
+    make_metal_layer_transparent(metal);
+    [host setWantsLayer:YES];
+    if (container.layer && metal && container.layer.superlayer &&
+        container.layer.superlayer == metal.superlayer) {
+        [metal.superlayer insertSublayer:container.layer below:metal];
+    } else if (container.layer) {
+        container.layer.zPosition = metal ? (metal.zPosition - 1.0) : -1.0;
+        if (metal) metal.zPosition = MAX(metal.zPosition, 0.0);
+    }
+}
+
+/*
+ * Underlay container. hitTest: returns nil so AppKit never delivers mouse events to the
+ * visually underlying WKWebView. Compose owns hit-testing: overlays drawn after WebSurface
+ * receive the event, and an uncovered WebSurface forwards the matching pointer into WKWebView.
+ */
+@interface CmpUnderlayContainerView : NSView
+@end
+
+@implementation CmpUnderlayContainerView
+- (BOOL)isFlipped {
+    return YES;
+}
+- (NSView *)hitTest:(NSPoint)point {
+    (void)point;
+    return nil;
+}
+- (BOOL)acceptsFirstResponder {
+    return NO;
+}
+@end
+
+static void apply_underlay_frame(cmp_webview *view) {
+    WKWebView *webView = wv(view);
+    NSView *host = host_view(view);
+    NSView *container = container_view(view);
+    if (!webView || !host || !container) return;
+    int w = view->last_w;
+    int h = view->last_h;
+    if (w <= 0 || h <= 0) {
+        container.hidden = YES;
+        webView.hidden = YES;
+        container.frame = NSMakeRect(0, 0, 0, 0);
+        webView.frame = NSMakeRect(0, 0, 0, 0);
+        return;
+    }
+    NSRect bounds = host.bounds;
+    CGFloat y = host.isFlipped ? (bounds.origin.y + (CGFloat)view->last_y)
+                               : (bounds.origin.y + bounds.size.height - (CGFloat)view->last_y - (CGFloat)h);
+    container.hidden = NO;
+    webView.hidden = NO;
+    container.frame = NSMakeRect(bounds.origin.x + (CGFloat)view->last_x, y, (CGFloat)w, (CGFloat)h);
+    webView.frame = container.bounds;
+    order_container_below_metal(view);
+}
+
 static void apply_frame(cmp_webview *view) {
+    if (view && view->underlay) {
+        apply_underlay_frame(view);
+        return;
+    }
     WKWebView *webView = wv(view);
     NSView *host = host_view(view);
     if (!webView || !host) return;
@@ -262,6 +388,21 @@ void cmp_webview_destroy(cmp_webview *view) {
         }
         if (delegate) delegate.owner = NULL;
         stop_observing_host_frame(view);
+        if (view->keyMonitor) {
+            [NSEvent removeMonitor:(__bridge id)view->keyMonitor];
+            CFBridgingRelease(view->keyMonitor);
+            view->keyMonitor = NULL;
+        }
+        if (view->containerView) {
+            NSView *container = (__bridge NSView *)view->containerView;
+            [container removeFromSuperview];
+            CFBridgingRelease(view->containerView);
+            view->containerView = NULL;
+        }
+        if (view->metalLayer) {
+            CFBridgingRelease(view->metalLayer);
+            view->metalLayer = NULL;
+        }
         if (view->hostView) {
             CFBridgingRelease(view->hostView);
             view->hostView = NULL;
@@ -478,12 +619,68 @@ void cmp_webview_attach_macos(cmp_webview *view, void *host, int host_is_awt, in
         view->last_y = 0;
         view->last_w = 0;
         view->last_h = 0;
+        view->underlay = 0;
         [hostView setWantsLayer:YES];
         [webView removeFromSuperview];
+        if (view->containerView) {
+            NSView *container = (__bridge NSView *)view->containerView;
+            [container removeFromSuperview];
+        }
         [hostView addSubview:webView];
         observe_host_frame(view, hostView);
         apply_frame(view);
     });
+}
+
+int cmp_webview_attach_macos_underlay(cmp_webview *view, void *host, int host_is_awt) {
+    if (!view || !host) return 0;
+    __block int ok = 0;
+    run_on_main_sync(^{
+        WKWebView *webView = wv(view);
+        NSView *hostView = (__bridge NSView *)host;
+        if (!webView || !hostView) return;
+        CALayer *metal = metal_layer_for_host(hostView);
+        if (!metal) {
+            /* Skiko Metal has not installed AWTMetalLayer yet; caller should retry or fall back. */
+            return;
+        }
+        stop_observing_host_frame(view);
+        if (view->hostView) {
+            CFBridgingRelease(view->hostView);
+            view->hostView = NULL;
+        }
+        if (view->metalLayer) {
+            CFBridgingRelease(view->metalLayer);
+            view->metalLayer = NULL;
+        }
+        view->hostView = (void *)CFBridgingRetain(hostView);
+        view->metalLayer = (void *)CFBridgingRetain(metal);
+        view->host_is_awt = host_is_awt;
+        view->attached = 1;
+        view->underlay = 1;
+        view->last_x = 0;
+        view->last_y = 0;
+        view->last_w = 0;
+        view->last_h = 0;
+        make_metal_layer_transparent(metal);
+        [hostView setWantsLayer:YES];
+        NSView *container = container_view(view);
+        if (!container) {
+            container = [[CmpUnderlayContainerView alloc] initWithFrame:NSMakeRect(0, 0, 1, 1)];
+            container.wantsLayer = YES;
+            container.layer.masksToBounds = YES;
+            view->containerView = (void *)CFBridgingRetain(container);
+        }
+        [webView removeFromSuperview];
+        [container removeFromSuperview];
+        [hostView addSubview:container positioned:NSWindowBelow relativeTo:nil];
+        [container addSubview:webView];
+        webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        observe_host_frame(view, hostView);
+        apply_frame(view);
+        ok = 1;
+    });
+    return ok;
 }
 
 void cmp_webview_attach_x11(cmp_webview *view, unsigned long parent_xid) {
@@ -496,10 +693,26 @@ void cmp_webview_detach(cmp_webview *view) {
     run_on_main_sync(^{
         WKWebView *webView = wv(view);
         view->attached = 0;
+        view->underlay = 0;
+        view->webview_focused = 0;
         stop_observing_host_frame(view);
+        if (view->keyMonitor) {
+            [NSEvent removeMonitor:(__bridge id)view->keyMonitor];
+            CFBridgingRelease(view->keyMonitor);
+            view->keyMonitor = NULL;
+        }
         if (webView) {
             [webView removeFromSuperview];
             webView.hidden = YES;
+        }
+        if (view->containerView) {
+            NSView *container = (__bridge NSView *)view->containerView;
+            [container removeFromSuperview];
+            container.hidden = YES;
+        }
+        if (view->metalLayer) {
+            CFBridgingRelease(view->metalLayer);
+            view->metalLayer = NULL;
         }
         if (view->hostView) {
             CFBridgingRelease(view->hostView);
@@ -534,6 +747,229 @@ void *cmp_webview_native_handle(cmp_webview *view) {
 
 const char *cmp_webview_engine_name(void) {
     return "WKWebView";
+}
+
+static NSEventType ns_event_type_for_pointer(int type) {
+    switch (type) {
+        case 1: return NSEventTypeLeftMouseDown;
+        case 2: return NSEventTypeLeftMouseUp;
+        case 3: return NSEventTypeLeftMouseDragged;
+        case 7: return NSEventTypeRightMouseDown;
+        case 8: return NSEventTypeRightMouseUp;
+        default: return NSEventTypeMouseMoved;
+    }
+}
+
+static void install_key_monitor(cmp_webview *view) {
+    if (!view || view->keyMonitor) return;
+    cmp_webview *owner = view;
+    id monitor = [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged)
+                                                      handler:^NSEvent *(NSEvent *event) {
+        if (!owner->webview_focused || !owner->attached || !owner->underlay) return event;
+        WKWebView *webView = wv(owner);
+        NSWindow *window = webView.window;
+        if (!webView || !window) return event;
+        if (event.window && event.window != window) return event;
+        /* WKWebView is first responder, but AWT's key pipeline can still swallow IME.
+         * Deliver the event to the current first responder and consume it so AppKit
+         * does not also route the same key through AWTView. */
+        NSResponder *responder = window.firstResponder ?: webView;
+        if (event.type == NSEventTypeKeyDown) {
+            [responder keyDown:event];
+        } else if (event.type == NSEventTypeKeyUp) {
+            [responder keyUp:event];
+        } else {
+            [responder flagsChanged:event];
+        }
+        return nil;
+    }];
+    view->keyMonitor = (void *)CFBridgingRetain(monitor);
+}
+
+void cmp_webview_set_webview_focused(cmp_webview *view, int focused) {
+    if (!view) return;
+    run_on_main_async(^{
+        WKWebView *webView = wv(view);
+        NSView *host = host_view(view);
+        NSWindow *window = webView.window ?: host.window;
+        view->webview_focused = focused ? 1 : 0;
+        if (!window) return;
+        if (focused && webView) {
+            if (!window.isKeyWindow) [window makeKeyAndOrderFront:nil];
+            [window makeFirstResponder:webView];
+            install_key_monitor(view);
+        } else if (host) {
+            [window makeFirstResponder:host];
+            if (view->keyMonitor) {
+                [NSEvent removeMonitor:(__bridge id)view->keyMonitor];
+                CFBridgingRelease(view->keyMonitor);
+                view->keyMonitor = NULL;
+            }
+        }
+    });
+}
+
+int cmp_webview_forward_pointer(
+    cmp_webview *view,
+    int type,
+    int x,
+    int y,
+    int button,
+    float dx,
+    float dy,
+    int modifiers
+) {
+    (void)button;
+    if (!view || !view->underlay || !view->attached) return 0;
+    __block int handled = 0;
+    run_on_main_sync(^{
+        WKWebView *webView = wv(view);
+        NSView *host = host_view(view);
+        NSView *container = container_view(view);
+        NSWindow *window = webView.window ?: host.window;
+        if (!webView || !host || !container || !window || container.hidden) return;
+
+        NSPoint hostPoint = host.isFlipped
+            ? NSMakePoint((CGFloat)x, (CGFloat)y)
+            : NSMakePoint((CGFloat)x, host.bounds.size.height - (CGFloat)y);
+        NSPoint windowPoint = [host convertPoint:hostPoint toView:nil];
+        NSPoint containerPoint = [container convertPoint:hostPoint fromView:host];
+        NSView *webSuperview = webView.superview ?: container;
+        NSPoint hitPoint = [webSuperview convertPoint:containerPoint fromView:container];
+        NSView *hit = [webView hitTest:hitPoint];
+        if (!hit) hit = webView;
+
+        NSEventModifierFlags flags = 0;
+        if (modifiers & 1) flags |= NSEventModifierFlagShift;
+        if (modifiers & 2) flags |= NSEventModifierFlagControl;
+        if (modifiers & 4) flags |= NSEventModifierFlagOption;
+        if (modifiers & 8) flags |= NSEventModifierFlagCommand;
+
+        if (type == 4) {
+            /* Compose Desktop scrollDelta is in line units, not pixels. */
+            int32_t pixelDx = (int32_t)lroundf(-dx * 40.0f);
+            int32_t pixelDy = (int32_t)lroundf(-dy * 40.0f);
+            CGEventRef cg = CGEventCreateScrollWheelEvent(
+                NULL, kCGScrollEventUnitPixel, 2, pixelDy, pixelDx);
+            if (!cg) return;
+            NSPoint screenPoint = [window convertPointToScreen:windowPoint];
+            NSScreen *mainScreen = [[NSScreen screens] firstObject] ?: window.screen;
+            CGFloat cgY = mainScreen ? (NSMaxY(mainScreen.frame) - screenPoint.y) : screenPoint.y;
+            CGEventSetLocation(cg, CGPointMake(screenPoint.x, cgY));
+            NSEvent *scroll = [NSEvent eventWithCGEvent:cg];
+            CFRelease(cg);
+            if (scroll) {
+                [hit scrollWheel:scroll];
+                handled = 1;
+            }
+            return;
+        }
+
+        if (type == 5) {
+            NSEvent *enter = [NSEvent enterExitEventWithType:NSEventTypeMouseEntered
+                                                    location:windowPoint
+                                               modifierFlags:flags
+                                                   timestamp:NSProcessInfo.processInfo.systemUptime
+                                                windowNumber:window.windowNumber
+                                                     context:nil
+                                                 eventNumber:0
+                                              trackingNumber:0
+                                                    userData:NULL];
+            [hit mouseEntered:enter];
+            handled = 1;
+            return;
+        }
+        if (type == 6) {
+            NSEvent *exit = [NSEvent enterExitEventWithType:NSEventTypeMouseExited
+                                                   location:windowPoint
+                                              modifierFlags:flags
+                                                  timestamp:NSProcessInfo.processInfo.systemUptime
+                                               windowNumber:window.windowNumber
+                                                    context:nil
+                                                eventNumber:0
+                                             trackingNumber:0
+                                                   userData:NULL];
+            [hit mouseExited:exit];
+            handled = 1;
+            return;
+        }
+
+        NSEventType nsType = ns_event_type_for_pointer(type);
+        NSInteger clickCount = 0;
+        if (type == 1 || type == 7) {
+            int button = (type == 7) ? 1 : 0;
+            double now = NSProcessInfo.processInfo.systemUptime;
+            double interval = [NSEvent doubleClickInterval];
+            int dxClick = x - view->last_click_x;
+            int dyClick = y - view->last_click_y;
+            int closeEnough = (dxClick * dxClick + dyClick * dyClick) <= 16;
+            if (view->last_click_count >= 1 && view->last_click_count < 3 &&
+                view->last_click_button == button &&
+                (now - view->last_click_time) <= interval &&
+                closeEnough) {
+                clickCount = view->last_click_count + 1;
+            } else {
+                clickCount = 1;
+            }
+            view->last_click_count = (int)clickCount;
+            view->last_click_button = button;
+            view->last_click_time = now;
+            view->last_click_x = x;
+            view->last_click_y = y;
+        } else if (type == 2 || type == 8) {
+            clickCount = view->last_click_count > 0 ? view->last_click_count : 1;
+        }
+        NSEvent *event = [NSEvent mouseEventWithType:nsType
+                                           location:windowPoint
+                                      modifierFlags:flags
+                                          timestamp:NSProcessInfo.processInfo.systemUptime
+                                       windowNumber:window.windowNumber
+                                            context:nil
+                                        eventNumber:0
+                                         clickCount:clickCount
+                                           pressure:(type == 2 || type == 8) ? 0.0 : 1.0];
+        if (!event) return;
+        switch (type) {
+            case 1:
+                view->webview_focused = 1;
+                if (!window.isKeyWindow) [window makeKeyAndOrderFront:nil];
+                [window makeFirstResponder:webView];
+                install_key_monitor(view);
+                [hit mouseDown:event];
+                break;
+            case 2:
+                [hit mouseUp:event];
+                break;
+            case 3:
+                [hit mouseDragged:event];
+                break;
+            case 7:
+                view->webview_focused = 1;
+                if (!window.isKeyWindow) [window makeKeyAndOrderFront:nil];
+                [window makeFirstResponder:webView];
+                install_key_monitor(view);
+                [hit rightMouseDown:event];
+                break;
+            case 8:
+                [hit rightMouseUp:event];
+                break;
+            default:
+                [hit mouseMoved:event];
+                break;
+        }
+        handled = 1;
+    });
+    return handled;
+}
+
+int cmp_webview_underlay_available(void *host) {
+    if (!host) return 0;
+    __block int available = 0;
+    run_on_main_sync(^{
+        NSView *hostView = (__bridge NSView *)host;
+        available = metal_layer_for_host(hostView) ? 1 : 0;
+    });
+    return available;
 }
 
 /* Silence unused helper warning if the compiler is picky about dup_utf8. */

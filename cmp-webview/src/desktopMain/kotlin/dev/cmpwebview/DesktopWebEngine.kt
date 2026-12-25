@@ -17,6 +17,7 @@ internal class DesktopWebEngine(
     private val nextRequestId = AtomicInteger(1)
     private val pending = mutableListOf<() -> Unit>()
     private var attachedComponent: Component? = null
+    private var underlayAttached: Boolean = false
 
     val handle: Long
     val bridge: DesktopWebViewBridge
@@ -37,12 +38,35 @@ internal class DesktopWebEngine(
 
     fun attach(component: Component) {
         attachedComponent = component
+        underlayAttached = false
         NativeWebViewJni.nativeAttach(handle, component)
         syncBounds(component)
-        val queued = pending.toList()
-        pending.clear()
-        queued.forEach { it() }
+        flushPending()
     }
+
+    /**
+     * Places WKWebView beneath the Skiko Metal layer. Returns false when Metal is unavailable
+     * so [DesktopWebSurface] can fall back to the heavyweight [javax.swing.SwingPanel] host.
+     */
+    fun attachUnderlay(component: Component): Boolean {
+        return try {
+            if (!NativeWebViewJni.nativeUnderlayAvailable(component)) {
+                return false
+            }
+            val attached = NativeWebViewJni.nativeAttachUnderlay(handle, component)
+            if (!attached) return false
+            attachedComponent = component
+            underlayAttached = true
+            flushPending()
+            true
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun isUnderlayAttached(): Boolean = underlayAttached
 
     fun detach() {
         detach(null)
@@ -60,7 +84,12 @@ internal class DesktopWebEngine(
             return
         }
         attachedComponent = null
+        underlayAttached = false
         NativeWebViewJni.nativeDetach(handle)
+        try {
+            NativeWebViewJni.nativeSetWebViewFocused(handle, false)
+        } catch (_: UnsatisfiedLinkError) {
+        }
     }
 
     fun isAttachedTo(component: Component): Boolean = attachedComponent === component
@@ -80,6 +109,34 @@ internal class DesktopWebEngine(
     fun syncBounds(component: Component) {
         val bounds = hostBoundsInWindowContent(component)
         setBounds(bounds.x, bounds.y, bounds.width, bounds.height)
+    }
+
+    fun setUnderlayBounds(bounds: HostBounds) {
+        setBounds(bounds.x, bounds.y, bounds.width, bounds.height)
+    }
+
+    fun forwardPointer(
+        type: Int,
+        x: Int,
+        y: Int,
+        button: Int = 0,
+        dx: Float = 0f,
+        dy: Float = 0f,
+        modifiers: Int = 0,
+    ) {
+        if (!underlayAttached) return
+        try {
+            NativeWebViewJni.nativeForwardPointer(handle, type, x, y, button, dx, dy, modifiers)
+        } catch (_: UnsatisfiedLinkError) {
+        }
+    }
+
+    fun setWebViewFocused(focused: Boolean) {
+        if (!underlayAttached && focused) return
+        try {
+            NativeWebViewJni.nativeSetWebViewFocused(handle, focused)
+        } catch (_: UnsatisfiedLinkError) {
+        }
     }
 
     override fun loadUrl(url: String, headers: Map<String, String>) {
@@ -134,6 +191,12 @@ internal class DesktopWebEngine(
         jsCallbacks.clear()
         listener = null
         NativeWebViewJni.nativeDestroy(handle)
+    }
+
+    private fun flushPending() {
+        val queued = pending.toList()
+        pending.clear()
+        queued.forEach { it() }
     }
 
     private fun runOnEngine(block: () -> Unit) {

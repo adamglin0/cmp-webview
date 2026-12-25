@@ -24,7 +24,7 @@ clang -shared -fPIC -O2 -fobjc-arc -arch "${CLANG_ARCH}" \
   "${ROOT}/jni/cmp_webview_jni_common.c" \
   "${ROOT}/macos/cmp_webview_mac.m" \
   -x objective-c "${ROOT}/macos/cmp_webview_jni_mac.c" -x none \
-  -framework Cocoa -framework WebKit -framework QuartzCore \
+  -framework Cocoa -framework WebKit -framework QuartzCore -framework CoreGraphics \
   -Wl,-undefined,dynamic_lookup \
   -o "${DEST}/libcmpwebview.dylib"
 echo "Built ${DEST}/libcmpwebview.dylib"
