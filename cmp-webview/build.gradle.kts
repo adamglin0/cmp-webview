@@ -150,8 +150,8 @@ publishing {
             url.set("https://github.com/adamglin0/cmp-webview")
             licenses {
                 license {
-                    name.set("The Apache License, Version 2.0")
-                    url.set("https://www.apache.org/licenses/LICENSE-2.0.txt")
+                    name.set("MIT + No Capture License (MITNC-1.1)")
+                    url.set("https://github.com/adamglin0/cmp-webview/blob/main/LICENSE")
                 }
             }
             developers {
