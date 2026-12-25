@@ -1,0 +1,15 @@
+.gradle/
+**/build/
+local.properties
+.idea/
+*.iml
+.kotlin/
+.DS_Store
+captures/
+*.apk
+*.aab
+xcuserdata/
+native/**/out/
+cmp-webview/src/desktopMain/resources/native/**/*.so
+cmp-webview/src/desktopMain/resources/native/**/*.dylib
+cmp-webview/src/desktopMain/resources/native/**/*.dll

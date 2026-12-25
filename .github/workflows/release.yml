@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish
+        required: true
+        default: v0.1.0
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_ACTOR: ${{ github.actor }}
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v7
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Linux WebView build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libx11-dev zip
+
+      - name: Build, test, and assemble the local Maven repository
+        run: |
+          ./gradlew \
+            :cmp-webview:compileKotlinDesktop \
+            :cmp-webview:compileAndroidMain \
+            :cmp-webview:compileKotlinJs \
+            :cmp-webview:compileKotlinWasmJs \
+            :cmp-webview:compileKotlinIosArm64 \
+            :cmp-webview:compileKotlinIosSimulatorArm64 \
+            :cmp-webview:desktopTest \
+            :cmp-webview:testAndroidHostTest \
+            :cmp-webview:publishAllPublicationsToProjectLocalRepository \
+            --stacktrace
+
+      - name: Archive the Maven repository
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          tar -czf "cmp-webview-${VERSION}-maven-repo.tar.gz" -C build repo
+          (cd build && zip -r "../cmp-webview-${VERSION}-maven-repo.zip" repo)
+
+      - name: Publish to GitHub Packages
+        run: ./gradlew :cmp-webview:publishAllPublicationsToGitHubPackagesRepository --stacktrace
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+          gh release create "${TAG}" \
+            --title "${TAG}" \
+            --generate-notes \
+            "cmp-webview-${VERSION}-maven-repo.tar.gz" \
+            "cmp-webview-${VERSION}-maven-repo.zip"
