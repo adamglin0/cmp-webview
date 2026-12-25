@@ -52,7 +52,7 @@ jobs:
 
   macos:
     name: macOS + iOS
-    runs-on: macos-latest
+    runs-on: self-hosted
     steps:
       - name: Check out sources
         uses: actions/checkout@v7

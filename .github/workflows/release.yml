@@ -50,7 +50,7 @@ jobs:
 
   native-macos:
     name: Native macOS
-    runs-on: macos-latest
+    runs-on: self-hosted
     steps:
       - name: Check out sources
         uses: actions/checkout@v7
@@ -139,7 +139,7 @@ jobs:
     # iOS klibs compile only on macOS. gradle.properties sets
     # kotlin.native.ignoreDisabledTargets=true, so publishing on ubuntu-latest
     # would skip iosArm64 / iosSimulatorArm64 and omit them from the KAR.
-    runs-on: macos-latest
+    runs-on: self-hosted
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GITHUB_ACTOR: ${{ github.actor }}
