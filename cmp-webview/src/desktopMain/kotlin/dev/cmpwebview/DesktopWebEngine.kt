@@ -1,0 +1,156 @@
+package dev.cmpwebview
+
+import dev.cmpwebview.desktop.NativeWebViewJni
+import dev.cmpwebview.desktop.NativeWebViewListener
+import dev.cmpwebview.desktop.NativeWebViewRuntime
+import java.awt.Component
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import javax.swing.SwingUtilities
+
+internal class DesktopWebEngine(
+    private val config: WebContentConfig,
+) : WebEngine {
+    private var listener: WebEngineListener? = null
+    private val jsHandlers = linkedMapOf<String, JsMessageHandler>()
+    private val jsCallbacks = ConcurrentHashMap<Int, (Result<String?>) -> Unit>()
+    private val nextRequestId = AtomicInteger(1)
+    private val pending = mutableListOf<() -> Unit>()
+    private var attachedComponent: Component? = null
+
+    val handle: Long
+    val bridge: DesktopWebViewBridge
+
+    init {
+        check(NativeWebViewRuntime.isAvailable()) {
+            "Native desktop WebView is unavailable: ${NativeWebViewRuntime.errorMessage()}"
+        }
+        jsHandlers.putAll(config.jsMessageHandlers)
+        handle = NativeWebViewJni.nativeCreate(NativeListener())
+        bridge = DesktopWebViewBridge(NativeWebViewJni.nativeGetViewHandle(handle), NativeWebViewJni.nativeEngineName())
+        jsHandlers.keys.forEach { NativeWebViewJni.nativeAddJsHandler(handle, it) }
+    }
+
+    override fun setListener(listener: WebEngineListener?) {
+        this.listener = listener
+    }
+
+    fun attach(component: Component) {
+        attachedComponent = component
+        NativeWebViewJni.nativeAttach(handle, component)
+        NativeWebViewJni.nativeResize(handle, component.width.coerceAtLeast(1), component.height.coerceAtLeast(1))
+        val queued = pending.toList()
+        pending.clear()
+        queued.forEach { it() }
+    }
+
+    fun detach() {
+        NativeWebViewJni.nativeDetach(handle)
+        attachedComponent = null
+    }
+
+    fun resize(width: Int, height: Int) {
+        NativeWebViewJni.nativeResize(handle, width.coerceAtLeast(1), height.coerceAtLeast(1))
+    }
+
+    override fun loadUrl(url: String, headers: Map<String, String>) {
+        runOnEngine {
+            NativeWebViewJni.nativeLoadUrl(
+                handle,
+                url,
+                headers.keys.toTypedArray(),
+                headers.values.toTypedArray(),
+            )
+        }
+    }
+
+    override fun loadHtml(html: String, baseUrl: String?, mimeType: String, encoding: String) {
+        runOnEngine { NativeWebViewJni.nativeLoadHtml(handle, html, baseUrl) }
+    }
+
+    override fun goBack() = runOnEngine { NativeWebViewJni.nativeGoBack(handle) }
+
+    override fun goForward() = runOnEngine { NativeWebViewJni.nativeGoForward(handle) }
+
+    override fun reload() = runOnEngine { NativeWebViewJni.nativeReload(handle) }
+
+    override fun stopLoading() = runOnEngine { NativeWebViewJni.nativeStopLoading(handle) }
+
+    override fun evaluateJavaScript(script: String, callback: (Result<String?>) -> Unit) {
+        val id = nextRequestId.getAndIncrement()
+        jsCallbacks[id] = callback
+        runOnEngine { NativeWebViewJni.nativeEvaluateJavaScript(handle, script, id) }
+    }
+
+    override fun addJsMessageHandler(name: String, handler: JsMessageHandler) {
+        jsHandlers[name] = handler
+        runOnEngine { NativeWebViewJni.nativeAddJsHandler(handle, name) }
+    }
+
+    override fun removeJsMessageHandler(name: String) {
+        jsHandlers.remove(name)
+        runOnEngine { NativeWebViewJni.nativeRemoveJsHandler(handle, name) }
+    }
+
+    override fun onSurfaceAttached(token: Any) {}
+
+    override fun onSurfaceDetached() {
+        detach()
+    }
+
+    override fun close() {
+        pending.clear()
+        jsCallbacks.clear()
+        listener = null
+        NativeWebViewJni.nativeDestroy(handle)
+    }
+
+    private fun runOnEngine(block: () -> Unit) {
+        if (attachedComponent == null) {
+            pending += block
+        } else {
+            block()
+        }
+    }
+
+    private inner class NativeListener : NativeWebViewListener {
+        override fun onUrlChanged(url: String?) = dispatch { listener?.onUrlChanged(url) }
+
+        override fun onTitleChanged(title: String?) = dispatch { listener?.onTitleChanged(title) }
+
+        override fun onLoadingChanged(isLoading: Boolean, progress: Float) =
+            dispatch { listener?.onLoadingChanged(isLoading, progress) }
+
+        override fun onHistoryChanged(canGoBack: Boolean, canGoForward: Boolean) =
+            dispatch { listener?.onHistoryChanged(canGoBack, canGoForward) }
+
+        override fun onError(url: String?, code: Int, description: String) =
+            dispatch { listener?.onError(WebError(url, code, description)) }
+
+        override fun onNavigationRequest(url: String, isRedirect: Boolean, isMainFrame: Boolean): Boolean {
+            val decision = listener?.onNavigationRequest(
+                NavigationRequest(url = url, isRedirect = isRedirect, isForMainFrame = isMainFrame),
+            ) ?: NavigationDecision.Allow
+            return decision == NavigationDecision.Allow
+        }
+
+        override fun onJsMessage(name: String, message: String) = dispatch {
+            listener?.onJsMessage(name, message)
+        }
+
+        override fun onJavaScriptResult(requestId: Int, result: String?, error: String?) {
+            val callback = jsCallbacks.remove(requestId) ?: return
+            dispatch {
+                if (error != null) callback(Result.failure(RuntimeException(error)))
+                else callback(Result.success(result))
+            }
+        }
+
+        private fun dispatch(block: () -> Unit) {
+            if (SwingUtilities.isEventDispatchThread()) block()
+            else SwingUtilities.invokeLater(block)
+        }
+    }
+}
+
+internal actual fun createPlatformWebEngine(config: WebContentConfig): WebEngine = DesktopWebEngine(config)
