@@ -46,9 +46,8 @@ if "%WEBVIEW2_SDK%"=="" (
       exit /b 1
     )
     mkdir "!WEBVIEW2_SDK!" 2>nul
-    rem NuGet packages are zip archives. Prefer unzip, then Windows tar, then PowerShell.
-    unzip -qo "!NUPKG!" -d "!WEBVIEW2_SDK!" 2>nul
-    if errorlevel 1 tar -xf "!NUPKG!" -C "!WEBVIEW2_SDK!"
+    rem NuGet packages are zip archives. Windows tar can extract them; PowerShell is the fallback.
+    tar -xf "!NUPKG!" -C "!WEBVIEW2_SDK!"
     if errorlevel 1 powershell -NoProfile -Command "Copy-Item -Force '!NUPKG!' '!NUPKG!.zip'; Expand-Archive -Force '!NUPKG!.zip' '!WEBVIEW2_SDK!'"
     if not exist "!WEBVIEW2_SDK!\build\native\include\WebView2.h" (
       echo Failed to extract the WebView2 NuGet package.
