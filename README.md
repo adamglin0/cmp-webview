@@ -4,6 +4,8 @@ Compose Multiplatform library that presents each platform's **native** WebView t
 
 Repository: [https://github.com/adamglin0/cmp-webview](https://github.com/adamglin0/cmp-webview)
 
+**Live Demo (WasmJs):** [https://adamglin0.github.io/cmp-webview/](https://adamglin0.github.io/cmp-webview/)
+
 The core split is the same as AndroidX:
 
 | AndroidX | This library | Role |
