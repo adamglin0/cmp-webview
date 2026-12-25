@@ -22,6 +22,7 @@ void cmp_webview_stop(cmp_webview *view);
 void cmp_webview_eval(cmp_webview *view, const char *script, int request_id);
 void cmp_webview_add_js_handler(cmp_webview *view, const char *name);
 void cmp_webview_remove_js_handler(cmp_webview *view, const char *name);
+/* Linux: parent_xid is an X11 Window. Windows: HWND. macOS: unused (JAWT attach is separate). */
 void cmp_webview_attach_x11(cmp_webview *view, unsigned long parent_xid);
 void cmp_webview_detach(cmp_webview *view);
 void cmp_webview_resize(cmp_webview *view, int width, int height);

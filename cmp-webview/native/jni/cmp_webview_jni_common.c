@@ -2,6 +2,7 @@
 
 #include <jni.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -150,14 +151,53 @@ JNIEXPORT void JNICALL Java_dev_cmpwebview_desktop_NativeWebViewJni_nativeDestro
     cmp_webview_destroy(view);
 }
 
+static char *serialize_headers(JNIEnv *env, jobjectArray keys, jobjectArray values) {
+    if (!keys || !values) return NULL;
+    jsize nkeys = (*env)->GetArrayLength(env, keys);
+    jsize nvals = (*env)->GetArrayLength(env, values);
+    jsize n = nkeys < nvals ? nkeys : nvals;
+    if (n <= 0) return NULL;
+    size_t cap = 64;
+    size_t len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return NULL;
+    buf[0] = 0;
+    for (jsize i = 0; i < n; i++) {
+        jstring jkey = (jstring)(*env)->GetObjectArrayElement(env, keys, i);
+        jstring jval = (jstring)(*env)->GetObjectArrayElement(env, values, i);
+        const char *key = jkey ? (*env)->GetStringUTFChars(env, jkey, NULL) : NULL;
+        const char *val = jval ? (*env)->GetStringUTFChars(env, jval, NULL) : NULL;
+        size_t need = (key ? strlen(key) : 0) + (val ? strlen(val) : 0) + 4;
+        if (len + need + 1 > cap) {
+            cap = (len + need + 1) * 2;
+            char *grown = (char *)realloc(buf, cap);
+            if (!grown) {
+                if (jkey && key) (*env)->ReleaseStringUTFChars(env, jkey, key);
+                if (jval && val) (*env)->ReleaseStringUTFChars(env, jval, val);
+                if (jkey) (*env)->DeleteLocalRef(env, jkey);
+                if (jval) (*env)->DeleteLocalRef(env, jval);
+                free(buf);
+                return NULL;
+            }
+            buf = grown;
+        }
+        len += (size_t)snprintf(buf + len, cap - len, "%s: %s\n", key ? key : "", val ? val : "");
+        if (jkey && key) (*env)->ReleaseStringUTFChars(env, jkey, key);
+        if (jval && val) (*env)->ReleaseStringUTFChars(env, jval, val);
+        if (jkey) (*env)->DeleteLocalRef(env, jkey);
+        if (jval) (*env)->DeleteLocalRef(env, jval);
+    }
+    return buf;
+}
+
 JNIEXPORT void JNICALL Java_dev_cmpwebview_desktop_NativeWebViewJni_nativeLoadUrl(
     JNIEnv *env, jobject thiz, jlong handle, jstring url, jobjectArray keys, jobjectArray values) {
     (void)thiz;
-    (void)keys;
-    (void)values;
     const char *curl = (*env)->GetStringUTFChars(env, url, NULL);
-    cmp_webview_load_url((cmp_webview *)(intptr_t)handle, curl, NULL);
+    char *headers = serialize_headers(env, keys, values);
+    cmp_webview_load_url((cmp_webview *)(intptr_t)handle, curl, headers);
     (*env)->ReleaseStringUTFChars(env, url, curl);
+    free(headers);
 }
 
 JNIEXPORT void JNICALL Java_dev_cmpwebview_desktop_NativeWebViewJni_nativeLoadHtml(

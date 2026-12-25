@@ -20,7 +20,16 @@ if ! pkg-config --exists webkit2gtk-4.1 gtk+-3.0 x11; then
   exit 0
 fi
 
-JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-amd64}"
+if [[ -z "${JAVA_HOME:-}" ]]; then
+  if command -v java >/dev/null 2>&1; then
+    JAVA_BIN="$(readlink -f "$(command -v java)")"
+    JAVA_HOME="$(dirname "$(dirname "${JAVA_BIN}")")"
+  else
+    echo "JAVA_HOME must point to a JDK" >&2
+    exit 1
+  fi
+fi
+
 JNI_INCLUDES="-I${JAVA_HOME}/include -I${JAVA_HOME}/include/linux"
 
 # shellcheck disable=SC2086

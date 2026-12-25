@@ -117,9 +117,17 @@ export GITHUB_TOKEN=ghp_...   # needs write:packages
 ./gradlew :cmp-webview:publishAllPublicationsToGitHubPackagesRepository
 ```
 
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every pull request and on pushes to `main`:
+
+- **Linux (`ubuntu-latest`)**: builds `libcmpwebview.so`, runs `:cmp-webview:desktopTest`, and compiles Android, JS, and WasmJs.
+- **macOS (`macos-latest`)**: builds `libcmpwebview.dylib` for `arm64` and `x64`, compiles `iosArm64` and `iosSimulatorArm64`, and runs `:cmp-webview:desktopTest`.
+- **Windows (`windows-latest`)**: downloads the Microsoft.Web.WebView2 NuGet SDK, builds `cmpwebview.dll` with the static WebView2 loader, and runs `:cmp-webview:desktopTest`.
+
 ## GitHub Release
 
-Pushing a `v*` tag, or running the **Release** workflow manually, builds and tests `:cmp-webview`, publishes to GitHub Packages, and creates a GitHub Release with:
+Pushing a `v*` tag, or running the **Release** workflow manually, builds native desktop libraries on Linux, macOS, and Windows, publishes from `macos-latest` so the Kotlin Archive includes real `iosArm64` and `iosSimulatorArm64` KLIBs, and creates a GitHub Release with:
 
 - `cmp-webview-<version>-maven-repo.tar.gz`
 - `cmp-webview-<version>-maven-repo.zip`
@@ -133,7 +141,14 @@ You can also download those archives from the [v0.1.0 release](https://github.co
 
 ## Desktop native builds
 
-Desktop uses a JNI shim around the OS WebView. Build the shim for the current OS before running the sample if the prebuilt library is not on the classpath.
+Desktop uses a JNI shim around the OS WebView. Local development builds compile the shim for the current OS and package it into the desktop JAR. Release and CI builds can also pass `-Pcmpwebview.prebuiltNativesDir=...` (or place files under `cmp-webview/build/prebuilt-natives/`) so one `cmp-webview-desktop-*.jar` contains:
+
+- `native/linux-x64/libcmpwebview.so`
+- `native/macos-arm64/libcmpwebview.dylib`
+- `native/macos-x64/libcmpwebview.dylib`
+- `native/windows-x64/cmpwebview.dll`
+
+`NativeWebViewRuntime` loads `linux-<arch>`, `macos-<arch>` (with a `macos-universal` fallback), or `windows-<arch>`.
 
 ### Linux (WebKitGTK)
 
@@ -156,6 +171,8 @@ Requires Xcode command-line tools. iOS and macOS Kotlin/Native targets must be b
 set WEBVIEW2_SDK=C:\path\to\Microsoft.Web.WebView2
 cmp-webview\native\windows\build.bat cmp-webview\build\native
 ```
+
+If `WEBVIEW2_SDK` is unset, `build.bat` downloads the pinned Microsoft.Web.WebView2 NuGet package. The Windows DLL statically links `WebView2LoaderStatic.lib`, so machines with the Edge WebView2 Runtime do not need an extra `WebView2Loader.dll`.
 
 ## Project layout
 
@@ -180,7 +197,7 @@ sample-android/       Android application
   :sample:compileKotlinDesktop :sample-android:compileDebugKotlin
 ```
 
-Kotlin/Native can compile the iOS klibs on Linux; producing an iOS app still requires macOS. Windows and macOS native shims require those operating systems.
+iOS Kotlin/Native targets compile on macOS. With `kotlin.native.ignoreDisabledTargets=true`, a Linux publish skips those targets, so release publication runs on `macos-latest`. Windows and macOS native shims require those operating systems.
 
 ## Toolchain
 

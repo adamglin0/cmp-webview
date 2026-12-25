@@ -16,8 +16,130 @@ permissions:
   packages: write
 
 jobs:
-  release:
+  native-linux:
+    name: Native Linux x64
     runs-on: ubuntu-latest
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: corretto
+          java-version: "21"
+
+      - name: Install Linux WebView build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libx11-dev
+
+      - name: Build Linux native shim
+        run: |
+          ./gradlew :cmp-webview:buildLinuxNativeWebView --stacktrace
+          test -f cmp-webview/build/native/linux-x64/libcmpwebview.so
+          mkdir -p staging/linux-x64
+          cp cmp-webview/build/native/linux-x64/libcmpwebview.so staging/linux-x64/
+
+      - name: Upload Linux native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-linux-x64
+          path: staging
+          if-no-files-found: error
+
+  native-macos:
+    name: Native macOS
+    runs-on: macos-latest
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: corretto
+          java-version: "21"
+
+      - name: Build macOS native shims
+        env:
+          CMP_WEBVIEW_MAC_X64: "1"
+        run: |
+          ./gradlew \
+            -Pcmpwebview.macosX64=true \
+            :cmp-webview:buildMacosNativeWebView \
+            :cmp-webview:buildMacosX64NativeWebView \
+            --stacktrace
+          test -f cmp-webview/build/native/macos-arm64/libcmpwebview.dylib
+          test -f cmp-webview/build/native/macos-x64/libcmpwebview.dylib
+          mkdir -p staging/macos-arm64 staging/macos-x64
+          cp cmp-webview/build/native/macos-arm64/libcmpwebview.dylib staging/macos-arm64/
+          cp cmp-webview/build/native/macos-x64/libcmpwebview.dylib staging/macos-x64/
+
+      - name: Upload macOS native libraries
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-macos
+          path: staging
+          if-no-files-found: error
+
+  native-windows:
+    name: Native Windows x64
+    runs-on: windows-latest
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: corretto
+          java-version: "21"
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Download WebView2 SDK
+        shell: pwsh
+        run: |
+          $version = "1.0.4402.50"
+          $root = "cmp-webview/build/webview2-sdk"
+          $sdk = Join-Path $root "Microsoft.Web.WebView2.$version"
+          New-Item -ItemType Directory -Force -Path $sdk | Out-Null
+          $nupkg = Join-Path $root "webview2.nupkg"
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/$version" -OutFile $nupkg
+          $zip = "$nupkg.zip"
+          Copy-Item -Force $nupkg $zip
+          Expand-Archive -Force -Path $zip -DestinationPath $sdk
+          $header = Join-Path $sdk "build/native/include/WebView2.h"
+          if (-not (Test-Path $header)) { throw "WebView2 headers were not extracted" }
+          $sdkAbs = (Resolve-Path $sdk).Path
+          Add-Content -Path $env:GITHUB_ENV -Value "WEBVIEW2_SDK=$sdkAbs"
+
+      - name: Build Windows native shim
+        shell: bash
+        run: |
+          ./gradlew :cmp-webview:buildWindowsNativeWebView --stacktrace
+          test -f cmp-webview/build/native/windows-x64/cmpwebview.dll
+          mkdir -p staging/windows-x64
+          cp cmp-webview/build/native/windows-x64/cmpwebview.dll staging/windows-x64/
+
+      - name: Upload Windows native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-windows-x64
+          path: staging
+          if-no-files-found: error
+
+  release:
+    name: Publish multiplatform artifacts
+    needs: [native-linux, native-macos, native-windows]
+    # iOS klibs compile only on macOS. gradle.properties sets
+    # kotlin.native.ignoreDisabledTargets=true, so publishing on ubuntu-latest
+    # would skip iosArm64 / iosSimulatorArm64 and omit them from the KAR.
+    runs-on: macos-latest
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GITHUB_ACTOR: ${{ github.actor }}
@@ -27,6 +149,7 @@ jobs:
 
       - name: Resolve release version
         id: meta
+        shell: bash
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             TAG="${{ inputs.tag }}"
@@ -40,17 +163,59 @@ jobs:
       - name: Set up JDK 21
         uses: actions/setup-java@v6
         with:
-          distribution: temurin
+          distribution: corretto
           java-version: "21"
 
-      - name: Install Linux WebView build dependencies
+      - name: Configure Android SDK
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libx11-dev zip
+          if [ -z "${ANDROID_HOME:-}" ] && [ -d "${HOME}/Library/Android/sdk" ]; then
+            echo "ANDROID_HOME=${HOME}/Library/Android/sdk" >> "${GITHUB_ENV}"
+            echo "ANDROID_SDK_ROOT=${HOME}/Library/Android/sdk" >> "${GITHUB_ENV}"
+          fi
+          if [ -z "${ANDROID_HOME:-}" ] && [ -d "/usr/local/lib/android/sdk" ]; then
+            echo "ANDROID_HOME=/usr/local/lib/android/sdk" >> "${GITHUB_ENV}"
+            echo "ANDROID_SDK_ROOT=/usr/local/lib/android/sdk" >> "${GITHUB_ENV}"
+          fi
+          echo "ANDROID_HOME=${ANDROID_HOME:-unset}"
+          test -n "${ANDROID_HOME:-}" || test -d "${HOME}/Library/Android/sdk" || test -d "/usr/local/lib/android/sdk"
+
+      - name: Download Linux native library
+        uses: actions/download-artifact@v4
+        with:
+          name: native-linux-x64
+          path: cmp-webview/build/prebuilt-natives
+
+      - name: Download macOS native libraries
+        uses: actions/download-artifact@v4
+        with:
+          name: native-macos
+          path: cmp-webview/build/prebuilt-natives
+
+      - name: Download Windows native library
+        uses: actions/download-artifact@v4
+        with:
+          name: native-windows-x64
+          path: cmp-webview/build/prebuilt-natives
+
+      - name: Verify prebuilt native layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="cmp-webview/build/prebuilt-natives"
+          find "${ROOT}" -type f | sort
+          test -f "${ROOT}/linux-x64/libcmpwebview.so"
+          test -f "${ROOT}/macos-arm64/libcmpwebview.dylib"
+          test -f "${ROOT}/macos-x64/libcmpwebview.dylib"
+          test -f "${ROOT}/windows-x64/cmpwebview.dll"
 
       - name: Build, test, and assemble the local Maven repository
+        env:
+          CMP_WEBVIEW_MAC_X64: "1"
         run: |
           ./gradlew \
+            -Pcmpwebview.prebuiltNativesDir=cmp-webview/build/prebuilt-natives \
+            -Pcmpwebview.macosX64=true \
             :cmp-webview:compileKotlinDesktop \
             :cmp-webview:compileAndroidMain \
             :cmp-webview:compileKotlinJs \
@@ -62,18 +227,43 @@ jobs:
             :cmp-webview:publishAllPublicationsToProjectLocalRepository \
             --stacktrace
 
+      - name: Verify published artifacts contain iOS klibs and all desktop natives
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.meta.outputs.version }}"
+          JAR="$(find build/repo -name "cmp-webview-desktop-${VERSION}.jar" | head -n 1)"
+          test -n "${JAR}"
+          jar tf "${JAR}" | grep -F "native/linux-x64/libcmpwebview.so"
+          jar tf "${JAR}" | grep -F "native/macos-arm64/libcmpwebview.dylib"
+          jar tf "${JAR}" | grep -F "native/macos-x64/libcmpwebview.dylib"
+          jar tf "${JAR}" | grep -F "native/windows-x64/cmpwebview.dll"
+
+          AAR="$(find build/repo -name "cmp-webview-android-${VERSION}.aar" | head -n 1)"
+          test -n "${AAR}"
+
+          KAR="$(find build/repo -name "cmp-webview-${VERSION}.kar.xz" | head -n 1)"
+          test -n "${KAR}"
+          TMP="$(mktemp -d)"
+          xz -dc "${KAR}" > "${TMP}/cmp-webview.kar"
+          unzip -l "${TMP}/cmp-webview.kar" | tee "${TMP}/kar-list.txt"
+          grep -E "iosArm64|ios_arm64" "${TMP}/kar-list.txt"
+          grep -E "iosSimulatorArm64|ios_simulator_arm64" "${TMP}/kar-list.txt"
+
       - name: Archive the Maven repository
+        shell: bash
         run: |
           VERSION="${{ steps.meta.outputs.version }}"
           tar -czf "cmp-webview-${VERSION}-maven-repo.tar.gz" -C build repo
           (cd build && zip -r "../cmp-webview-${VERSION}-maven-repo.zip" repo)
 
       - name: Publish to GitHub Packages
-        run: ./gradlew :cmp-webview:publishAllPublicationsToGitHubPackagesRepository --stacktrace
+        run: ./gradlew :cmp-webview:publishAllPublicationsToGitHubPackagesRepository -Pcmpwebview.prebuiltNativesDir=cmp-webview/build/prebuilt-natives -Pcmpwebview.macosX64=true --stacktrace
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           VERSION="${{ steps.meta.outputs.version }}"
