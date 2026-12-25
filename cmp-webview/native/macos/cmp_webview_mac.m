@@ -31,6 +31,7 @@ struct cmp_webview {
     int last_y;
     int last_w;
     int last_h;
+    void *frameObserver; /* NSNotification observer, retained */
 };
 
 static WKWebView *wv(cmp_webview *view) {
@@ -115,16 +116,43 @@ static void apply_frame(cmp_webview *view) {
     WKWebView *webView = wv(view);
     NSView *host = host_view(view);
     if (!webView || !host) return;
-    int w = view->last_w > 0 ? view->last_w : 1;
-    int h = view->last_h > 0 ? view->last_h : 1;
-    if (view->host_is_awt) {
-        webView.frame = NSMakeRect(0, 0, w, h);
+    int w = view->last_w;
+    int h = view->last_h;
+    if (w <= 0 || h <= 0) {
+        webView.hidden = YES;
+        webView.frame = NSMakeRect(0, 0, 0, 0);
         return;
     }
+    webView.hidden = NO;
     NSRect bounds = host.bounds;
-    CGFloat y = host.isFlipped ? (CGFloat)view->last_y
-                               : (bounds.origin.y + bounds.size.height - view->last_y - h);
-    webView.frame = NSMakeRect(bounds.origin.x + view->last_x, y, w, h);
+    CGFloat y = host.isFlipped ? (bounds.origin.y + (CGFloat)view->last_y)
+                               : (bounds.origin.y + bounds.size.height - (CGFloat)view->last_y - (CGFloat)h);
+    webView.frame = NSMakeRect(bounds.origin.x + (CGFloat)view->last_x, y, (CGFloat)w, (CGFloat)h);
+}
+
+static void stop_observing_host_frame(cmp_webview *view) {
+    if (!view || !view->frameObserver) return;
+    id observer = (__bridge id)view->frameObserver;
+    [[NSNotificationCenter defaultCenter] removeObserver:observer];
+    CFBridgingRelease(view->frameObserver);
+    view->frameObserver = NULL;
+}
+
+static void observe_host_frame(cmp_webview *view, NSView *hostView) {
+    stop_observing_host_frame(view);
+    if (!view || !hostView) return;
+    [hostView setPostsFrameChangedNotifications:YES];
+    /* Capture the cmp_webview pointer; the observer is removed before the view is freed. */
+    cmp_webview *owner = view;
+    id observer = [[NSNotificationCenter defaultCenter]
+        addObserverForName:NSViewFrameDidChangeNotification
+                    object:hostView
+                     queue:nil
+                usingBlock:^(NSNotification *note) {
+                    (void)note;
+                    apply_frame(owner);
+                }];
+    view->frameObserver = (void *)CFBridgingRetain(observer);
 }
 
 @interface CmpNavDelegate : NSObject <WKNavigationDelegate, WKScriptMessageHandler>
@@ -206,7 +234,8 @@ cmp_webview *cmp_webview_create(cmp_event_cb cb, void *user) {
         delegate.owner = view;
         WKWebView *webView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:config];
         webView.navigationDelegate = delegate;
-        webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        webView.autoresizingMask = NSViewNotSizable;
+        webView.hidden = YES;
         [config.userContentController addScriptMessageHandler:delegate name:@"cmpWebView"];
 
         view->webView = (void *)CFBridgingRetain(webView);
@@ -232,6 +261,7 @@ void cmp_webview_destroy(cmp_webview *view) {
             [webView removeFromSuperview];
         }
         if (delegate) delegate.owner = NULL;
+        stop_observing_host_frame(view);
         if (view->hostView) {
             CFBridgingRelease(view->hostView);
             view->hostView = NULL;
@@ -430,6 +460,7 @@ void cmp_webview_attach_macos(cmp_webview *view, void *host, int host_is_awt, in
         WKWebView *webView = wv(view);
         NSView *hostView = (__bridge NSView *)host;
         if (!webView || !hostView) return;
+        stop_observing_host_frame(view);
         if (view->hostView) {
             CFBridgingRelease(view->hostView);
             view->hostView = NULL;
@@ -437,15 +468,16 @@ void cmp_webview_attach_macos(cmp_webview *view, void *host, int host_is_awt, in
         view->hostView = (void *)CFBridgingRetain(hostView);
         view->host_is_awt = host_is_awt;
         view->attached = 1;
+        /* dsi->bounds may be in AWTView points; Kotlin immediately follows up with setBounds. */
         view->last_x = x;
         view->last_y = y;
-        view->last_w = w > 0 ? w : 1;
-        view->last_h = h > 0 ? h : 1;
+        view->last_w = w;
+        view->last_h = h;
         [hostView setWantsLayer:YES];
         [webView removeFromSuperview];
         [hostView addSubview:webView];
+        observe_host_frame(view, hostView);
         apply_frame(view);
-        webView.hidden = NO;
     });
 }
 
@@ -459,6 +491,7 @@ void cmp_webview_detach(cmp_webview *view) {
     run_on_main_sync(^{
         WKWebView *webView = wv(view);
         view->attached = 0;
+        stop_observing_host_frame(view);
         if (webView) {
             [webView removeFromSuperview];
             webView.hidden = YES;
@@ -473,8 +506,19 @@ void cmp_webview_detach(cmp_webview *view) {
 void cmp_webview_resize(cmp_webview *view, int width, int height) {
     if (!view) return;
     run_on_main_async(^{
-        view->last_w = width > 0 ? width : 1;
-        view->last_h = height > 0 ? height : 1;
+        view->last_w = width;
+        view->last_h = height;
+        if (view->attached) apply_frame(view);
+    });
+}
+
+void cmp_webview_set_bounds(cmp_webview *view, int x, int y, int width, int height) {
+    if (!view) return;
+    run_on_main_async(^{
+        view->last_x = x;
+        view->last_y = y;
+        view->last_w = width;
+        view->last_h = height;
         if (view->attached) apply_frame(view);
     });
 }

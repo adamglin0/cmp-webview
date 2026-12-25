@@ -522,6 +522,13 @@ void cmp_webview_resize(cmp_webview *view, int width, int height) {
     g_idle_add(idle_resize, call);
 }
 
+void cmp_webview_set_bounds(cmp_webview *view, int x, int y, int width, int height) {
+    (void)x;
+    (void)y;
+    /* Linux X11 Canvas has its own child native window positioned by AWT. */
+    cmp_webview_resize(view, width, height);
+}
+
 void *cmp_webview_native_handle(cmp_webview *view) {
     return view ? view->web_view : NULL;
 }

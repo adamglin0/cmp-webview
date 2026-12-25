@@ -7,6 +7,8 @@ import androidx.compose.ui.awt.SwingPanel
 import java.awt.Canvas
 import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
+import java.awt.event.HierarchyBoundsAdapter
+import java.awt.event.HierarchyEvent
 
 /**
  * Presents the native OS WebView inside a Compose Desktop [SwingPanel].
@@ -47,7 +49,7 @@ fun WebSurface(
                 if (!engine.isAttachedTo(host) && host.isDisplayable) {
                     engine.attach(host)
                 }
-                engine.resize(host.width, host.height)
+                engine.syncBounds(host)
                 bridgeUpdate(engine.bridge)
             },
         )
@@ -62,11 +64,25 @@ internal class NativeWebViewHost(
     init {
         addComponentListener(object : ComponentAdapter() {
             override fun componentResized(e: ComponentEvent) {
-                engine.resize(width, height)
+                syncNativeBounds()
+            }
+
+            override fun componentMoved(e: ComponentEvent) {
+                syncNativeBounds()
             }
 
             override fun componentShown(e: ComponentEvent) {
                 engine.attach(this@NativeWebViewHost)
+                syncNativeBounds()
+            }
+        })
+        addHierarchyBoundsListener(object : HierarchyBoundsAdapter() {
+            override fun ancestorMoved(e: HierarchyEvent) {
+                syncNativeBounds()
+            }
+
+            override fun ancestorResized(e: HierarchyEvent) {
+                syncNativeBounds()
             }
         })
     }
@@ -74,6 +90,7 @@ internal class NativeWebViewHost(
     override fun addNotify() {
         super.addNotify()
         engine.attach(this)
+        syncNativeBounds()
     }
 
     override fun removeNotify() {
@@ -81,5 +98,10 @@ internal class NativeWebViewHost(
         // already taken the session over, leave it attached there.
         engine.detach(this)
         super.removeNotify()
+    }
+
+    private fun syncNativeBounds() {
+        if (!engine.isAttachedTo(this)) return
+        engine.syncBounds(this)
     }
 }

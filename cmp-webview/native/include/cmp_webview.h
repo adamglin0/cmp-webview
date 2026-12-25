@@ -26,6 +26,7 @@ void cmp_webview_remove_js_handler(cmp_webview *view, const char *name);
 void cmp_webview_attach_x11(cmp_webview *view, unsigned long parent_xid);
 void cmp_webview_detach(cmp_webview *view);
 void cmp_webview_resize(cmp_webview *view, int width, int height);
+void cmp_webview_set_bounds(cmp_webview *view, int x, int y, int width, int height);
 void *cmp_webview_native_handle(cmp_webview *view);
 const char *cmp_webview_engine_name(void);
 
