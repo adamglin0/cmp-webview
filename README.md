@@ -193,4 +193,4 @@ Kotlin 2.5.0 is tested with Gradle 8.14–9.8.1 and AGP 8.8.2–9.4.1, so this p
 
 ## License
 
-This project is licensed under the MIT + No Capture License (`MITNC-1.1`, SPDX: `LicenseRef-MITNC-1.1`). See [LICENSE](LICENSE).
+This project is licensed under the MIT + NO CLAUDE License (`MITNC-1.0`, SPDX: `LicenseRef-MITNC-1.0`). See [LICENSE](LICENSE).

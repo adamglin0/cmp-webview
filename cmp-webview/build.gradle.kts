@@ -150,7 +150,7 @@ publishing {
             url.set("https://github.com/adamglin0/cmp-webview")
             licenses {
                 license {
-                    name.set("MIT + No Capture License (MITNC-1.1)")
+                    name.set("MIT + NO CLAUDE License (MITNC-1.0)")
                     url.set("https://github.com/adamglin0/cmp-webview/blob/main/LICENSE")
                 }
             }
