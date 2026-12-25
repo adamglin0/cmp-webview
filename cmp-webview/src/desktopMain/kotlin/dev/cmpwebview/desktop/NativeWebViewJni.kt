@@ -21,6 +21,7 @@ internal object NativeWebViewJni {
     external fun nativeAttach(handle: Long, awtComponent: java.awt.Component)
     external fun nativeDetach(handle: Long)
     external fun nativeResize(handle: Long, width: Int, height: Int)
+    external fun nativeSetBounds(handle: Long, x: Int, y: Int, width: Int, height: Int)
     external fun nativeGetViewHandle(handle: Long): Long
     external fun nativeEngineName(): String
 }

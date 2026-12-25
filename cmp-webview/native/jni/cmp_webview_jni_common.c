@@ -265,6 +265,12 @@ JNIEXPORT void JNICALL Java_dev_cmpwebview_desktop_NativeWebViewJni_nativeResize
     cmp_webview_resize((cmp_webview *)(intptr_t)handle, width, height);
 }
 
+JNIEXPORT void JNICALL Java_dev_cmpwebview_desktop_NativeWebViewJni_nativeSetBounds(
+    JNIEnv *env, jobject thiz, jlong handle, jint x, jint y, jint width, jint height) {
+    (void)env; (void)thiz;
+    cmp_webview_set_bounds((cmp_webview *)(intptr_t)handle, x, y, width, height);
+}
+
 JNIEXPORT jlong JNICALL Java_dev_cmpwebview_desktop_NativeWebViewJni_nativeGetViewHandle(JNIEnv *env, jobject thiz, jlong handle) {
     (void)env; (void)thiz;
     return (jlong)(intptr_t)cmp_webview_native_handle((cmp_webview *)(intptr_t)handle);

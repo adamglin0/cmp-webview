@@ -746,6 +746,13 @@ void cmp_webview_resize(cmp_webview *view, int width, int height) {
     run_on_ui_async(resize_on_ui, new ResizeArgs{view, width, height});
 }
 
+void cmp_webview_set_bounds(cmp_webview *view, int x, int y, int width, int height) {
+    (void)x;
+    (void)y;
+    /* Windows Canvas has its own child HWND positioned by AWT. */
+    cmp_webview_resize(view, width, height);
+}
+
 void *cmp_webview_native_handle(cmp_webview *view) {
     return view ? view->host : NULL;
 }

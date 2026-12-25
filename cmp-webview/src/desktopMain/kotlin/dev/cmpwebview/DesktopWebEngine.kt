@@ -38,7 +38,7 @@ internal class DesktopWebEngine(
     fun attach(component: Component) {
         attachedComponent = component
         NativeWebViewJni.nativeAttach(handle, component)
-        NativeWebViewJni.nativeResize(handle, component.width.coerceAtLeast(1), component.height.coerceAtLeast(1))
+        syncBounds(component)
         val queued = pending.toList()
         pending.clear()
         queued.forEach { it() }
@@ -67,6 +67,19 @@ internal class DesktopWebEngine(
 
     fun resize(width: Int, height: Int) {
         NativeWebViewJni.nativeResize(handle, width.coerceAtLeast(1), height.coerceAtLeast(1))
+    }
+
+    fun setBounds(x: Int, y: Int, width: Int, height: Int) {
+        try {
+            NativeWebViewJni.nativeSetBounds(handle, x, y, width, height)
+        } catch (_: UnsatisfiedLinkError) {
+            resize(width, height)
+        }
+    }
+
+    fun syncBounds(component: Component) {
+        val bounds = hostBoundsInWindowContent(component)
+        setBounds(bounds.x, bounds.y, bounds.width, bounds.height)
     }
 
     override fun loadUrl(url: String, headers: Map<String, String>) {
