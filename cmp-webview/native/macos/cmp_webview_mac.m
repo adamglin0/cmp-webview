@@ -1,116 +1,493 @@
 #import "../include/cmp_webview.h"
+
 #import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
 #import <WebKit/WebKit.h>
+#import <objc/runtime.h>
 #import <stdlib.h>
 #import <string.h>
+
+#ifndef JAWT_MACOSX_USE_CALAYER
+#define JAWT_MACOSX_USE_CALAYER 0x80000000
+#endif
+
+@protocol CmpJAWTSurfaceLayers
+@property(readwrite, retain) CALayer *layer;
+@property(readonly) CALayer *windowLayer;
+@end
+
+@class CmpNavDelegate;
+
+struct cmp_webview {
+    void *webView;   /* WKWebView *, retained */
+    void *delegate;  /* CmpNavDelegate *, retained */
+    void *hostView;  /* NSView *, retained */
+    cmp_event_cb cb;
+    cmp_nav_cb nav_cb;
+    void *user;
+    int host_is_awt;
+    int attached;
+    int last_x;
+    int last_y;
+    int last_w;
+    int last_h;
+};
+
+static WKWebView *wv(cmp_webview *view) {
+    return view ? (__bridge WKWebView *)view->webView : nil;
+}
+
+static CmpNavDelegate *del(cmp_webview *view) {
+    return view ? (__bridge CmpNavDelegate *)view->delegate : nil;
+}
+
+static NSView *host_view(cmp_webview *view) {
+    return view ? (__bridge NSView *)view->hostView : nil;
+}
+
+static void run_on_main_sync(void (^block)(void)) {
+    if ([NSThread isMainThread]) {
+        block();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), block);
+    }
+}
+
+static void run_on_main_async(void (^block)(void)) {
+    if ([NSThread isMainThread]) {
+        block();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), block);
+    }
+}
+
+static char *dup_utf8(NSString *value) {
+    if (!value) return strdup("");
+    const char *utf8 = value.UTF8String;
+    return strdup(utf8 ? utf8 : "");
+}
+
+static NSString *js_result_string(id result) {
+    if (!result || result == [NSNull null]) return @"null";
+    if ([result isKindOfClass:[NSString class]]) return (NSString *)result;
+    if ([result isKindOfClass:[NSNumber class]]) return [(NSNumber *)result stringValue];
+    if ([NSJSONSerialization isValidJSONObject:result]) {
+        NSData *data = [NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
+        if (data) {
+            NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+            if (json) return json;
+        }
+    }
+    return [result description] ?: @"null";
+}
+
+static void emit_event(cmp_webview *view, const char *type, NSString *payload) {
+    if (view && view->cb) {
+        view->cb(view->user, type, payload ? payload.UTF8String : "");
+    }
+}
+
+static void emit_history(cmp_webview *view) {
+    WKWebView *webView = wv(view);
+    if (!webView) return;
+    emit_event(view, "history",
+               [NSString stringWithFormat:@"%d|%d", webView.canGoBack ? 1 : 0, webView.canGoForward ? 1 : 0]);
+}
+
+static NSString *escape_js_name(const char *name) {
+    NSString *raw = name ? [NSString stringWithUTF8String:name] : @"";
+    raw = [raw stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
+    raw = [raw stringByReplacingOccurrencesOfString:@"'" withString:@"\\'"];
+    return raw;
+}
+
+static NSString *handler_script(const char *name) {
+    NSString *escaped = escape_js_name(name);
+    return [NSString stringWithFormat:
+            @"(function(){var n='%@';if(!window[n])window[n]={};"
+            "window[n].postMessage=function(m){var p=(typeof m==='string')?m:JSON.stringify(m);"
+            "if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers[n]){"
+            "window.webkit.messageHandlers[n].postMessage(p);}};})();",
+            escaped];
+}
+
+static void apply_frame(cmp_webview *view) {
+    WKWebView *webView = wv(view);
+    NSView *host = host_view(view);
+    if (!webView || !host) return;
+    int w = view->last_w > 0 ? view->last_w : 1;
+    int h = view->last_h > 0 ? view->last_h : 1;
+    if (view->host_is_awt) {
+        webView.frame = NSMakeRect(0, 0, w, h);
+        return;
+    }
+    NSRect bounds = host.bounds;
+    CGFloat y = host.isFlipped ? (CGFloat)view->last_y
+                               : (bounds.origin.y + bounds.size.height - view->last_y - h);
+    webView.frame = NSMakeRect(bounds.origin.x + view->last_x, y, w, h);
+}
 
 @interface CmpNavDelegate : NSObject <WKNavigationDelegate, WKScriptMessageHandler>
 @property(nonatomic, assign) cmp_webview *owner;
 @end
 
-struct cmp_webview {
-    WKWebView *webView;
-    NSWindow *window;
-    CmpNavDelegate *delegate;
-    cmp_event_cb cb;
-    void *user;
-};
-
 @implementation CmpNavDelegate
-- (void)emit:(const char *)type payload:(NSString *)payload {
-    if (self.owner && self.owner->cb) {
-        self.owner->cb(self.owner->user, type, payload ? payload.UTF8String : "");
-    }
-}
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
-    [self emit:"loading" payload:@"1|0.1"];
-    [self emit:"url" payload:webView.URL.absoluteString];
+    (void)navigation;
+    emit_event(self.owner, "loading", @"1|0.1");
+    emit_event(self.owner, "url", webView.URL.absoluteString);
+    emit_history(self.owner);
+}
+- (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
+    (void)navigation;
+    emit_event(self.owner, "url", webView.URL.absoluteString);
+    emit_event(self.owner, "loading", @"1|0.5");
 }
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
-    [self emit:"url" payload:webView.URL.absoluteString];
-    [self emit:"title" payload:webView.title];
-    [self emit:"loading" payload:@"0|1"];
-    NSString *history = [NSString stringWithFormat:@"%d|%d", webView.canGoBack ? 1 : 0, webView.canGoForward ? 1 : 0];
-    [self emit:"history" payload:history];
+    (void)navigation;
+    emit_event(self.owner, "url", webView.URL.absoluteString);
+    emit_event(self.owner, "title", webView.title);
+    emit_event(self.owner, "loading", @"0|1");
+    emit_history(self.owner);
+}
+- (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    (void)navigation;
+    NSString *payload = [NSString stringWithFormat:@"%@|%ld|%@",
+                         webView.URL.absoluteString ?: @"", (long)error.code,
+                         error.localizedDescription ?: @"load failed"];
+    emit_event(self.owner, "error", payload);
+    emit_event(self.owner, "loading", @"0|1");
 }
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-    NSString *payload = [NSString stringWithFormat:@"%@|%ld|%@", webView.URL.absoluteString ?: @"", (long)error.code, error.localizedDescription];
-    [self emit:"error" payload:payload];
+    [self webView:webView didFailNavigation:navigation withError:error];
 }
-- (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message {
-    [self emit:"jsmessage" payload:[message.body description]];
+- (void)webView:(WKWebView *)webView
+    decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+                    decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    (void)webView;
+    NSString *url = navigationAction.request.URL.absoluteString ?: @"";
+    int allow = 1;
+    if (self.owner && self.owner->nav_cb) {
+        allow = self.owner->nav_cb(self.owner->user, url.UTF8String ? url.UTF8String : "");
+    }
+    decisionHandler(allow ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+}
+- (void)userContentController:(WKUserContentController *)userContentController
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    (void)userContentController;
+    NSString *name = message.name ?: @"cmpWebView";
+    NSString *body = nil;
+    if ([message.body isKindOfClass:[NSString class]]) {
+        body = (NSString *)message.body;
+    } else {
+        body = js_result_string(message.body);
+    }
+    emit_event(self.owner, "jsmessage", [NSString stringWithFormat:@"%@|%@", name, body ?: @""]);
 }
 @end
 
+static void ensure_appkit(void) {
+    [NSApplication sharedApplication];
+}
+
 cmp_webview *cmp_webview_create(cmp_event_cb cb, void *user) {
-    cmp_webview *view = calloc(1, sizeof(cmp_webview));
-    view->cb = cb;
-    view->user = user;
-    WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
-    view->delegate = [[CmpNavDelegate alloc] init];
-    view->delegate.owner = view;
-    [config.userContentController addScriptMessageHandler:view->delegate name:@"cmpWebView"];
-    view->webView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:config];
-    view->webView.navigationDelegate = view->delegate;
-    view->window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 800, 600)
-                                              styleMask:NSWindowStyleMaskBorderless
-                                                backing:NSBackingStoreBuffered
-                                                  defer:NO];
-    view->window.contentView = view->webView;
+    __block cmp_webview *view = NULL;
+    run_on_main_sync(^{
+        ensure_appkit();
+        view = calloc(1, sizeof(cmp_webview));
+        view->cb = cb;
+        view->user = user;
+        view->last_w = 800;
+        view->last_h = 600;
+
+        WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
+        config.preferences.javaScriptEnabled = YES;
+        CmpNavDelegate *delegate = [[CmpNavDelegate alloc] init];
+        delegate.owner = view;
+        WKWebView *webView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:config];
+        webView.navigationDelegate = delegate;
+        webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [config.userContentController addScriptMessageHandler:delegate name:@"cmpWebView"];
+
+        view->webView = (void *)CFBridgingRetain(webView);
+        view->delegate = (void *)CFBridgingRetain(delegate);
+    });
     return view;
 }
 
 void cmp_webview_set_nav_handler(cmp_webview *view, cmp_nav_cb cb) {
-    (void)view;
-    (void)cb;
+    if (view) view->nav_cb = cb;
 }
 
 void cmp_webview_destroy(cmp_webview *view) {
     if (!view) return;
-    [view->webView.configuration.userContentController removeScriptMessageHandlerForName:@"cmpWebView"];
-    [view->window close];
-    free(view);
+    run_on_main_sync(^{
+        WKWebView *webView = wv(view);
+        CmpNavDelegate *delegate = del(view);
+        if (webView) {
+            [webView stopLoading];
+            webView.navigationDelegate = nil;
+            [webView.configuration.userContentController removeAllUserScripts];
+            [webView.configuration.userContentController removeScriptMessageHandlerForName:@"cmpWebView"];
+            [webView removeFromSuperview];
+        }
+        if (delegate) delegate.owner = NULL;
+        if (view->hostView) {
+            CFBridgingRelease(view->hostView);
+            view->hostView = NULL;
+        }
+        if (view->webView) {
+            CFBridgingRelease(view->webView);
+            view->webView = NULL;
+        }
+        if (view->delegate) {
+            CFBridgingRelease(view->delegate);
+            view->delegate = NULL;
+        }
+        free(view);
+    });
+}
+
+static NSMutableURLRequest *request_with_headers(NSString *urlString, const char *headers) {
+    NSURL *nsurl = [NSURL URLWithString:urlString];
+    if (!nsurl) return nil;
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:nsurl];
+    if (headers && headers[0]) {
+        NSString *all = [NSString stringWithUTF8String:headers];
+        for (NSString *line in [all componentsSeparatedByString:@"\n"]) {
+            NSRange sep = [line rangeOfString:@":"];
+            if (sep.location == NSNotFound) continue;
+            NSString *key = [[line substringToIndex:sep.location]
+                stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            NSString *value = [[line substringFromIndex:sep.location + 1]
+                stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            if (key.length) [request setValue:value forHTTPHeaderField:key];
+        }
+    }
+    return request;
 }
 
 void cmp_webview_load_url(cmp_webview *view, const char *url, const char *headers) {
-    (void)headers;
-    NSURL *nsurl = [NSURL URLWithString:[NSString stringWithUTF8String:url]];
-    [view->webView loadRequest:[NSURLRequest requestWithURL:nsurl]];
+    if (!view) return;
+    char *url_copy = strdup(url ? url : "about:blank");
+    char *headers_copy = headers ? strdup(headers) : NULL;
+    run_on_main_async(^{
+        WKWebView *webView = wv(view);
+        if (webView) {
+            NSString *urlString = [NSString stringWithUTF8String:url_copy] ?: @"about:blank";
+            NSMutableURLRequest *request = request_with_headers(urlString, headers_copy);
+            if (request) [webView loadRequest:request];
+        }
+        free(url_copy);
+        free(headers_copy);
+    });
 }
 
 void cmp_webview_load_html(cmp_webview *view, const char *html, const char *base_url) {
-    NSURL *base = base_url ? [NSURL URLWithString:[NSString stringWithUTF8String:base_url]] : nil;
-    [view->webView loadHTMLString:[NSString stringWithUTF8String:html] baseURL:base];
+    if (!view) return;
+    char *html_copy = strdup(html ? html : "");
+    char *base_copy = base_url ? strdup(base_url) : NULL;
+    run_on_main_async(^{
+        WKWebView *webView = wv(view);
+        if (webView) {
+            NSString *htmlString = [NSString stringWithUTF8String:html_copy] ?: @"";
+            NSURL *base = nil;
+            if (base_copy) {
+                base = [NSURL URLWithString:[NSString stringWithUTF8String:base_copy]];
+            }
+            [webView loadHTMLString:htmlString baseURL:base];
+        }
+        free(html_copy);
+        free(base_copy);
+    });
 }
 
-void cmp_webview_go_back(cmp_webview *view) { [view->webView goBack]; }
-void cmp_webview_go_forward(cmp_webview *view) { [view->webView goForward]; }
-void cmp_webview_reload(cmp_webview *view) { [view->webView reload]; }
-void cmp_webview_stop(cmp_webview *view) { [view->webView stopLoading]; }
+void cmp_webview_go_back(cmp_webview *view) {
+    if (!view) return;
+    run_on_main_async(^{ [wv(view) goBack]; });
+}
+void cmp_webview_go_forward(cmp_webview *view) {
+    if (!view) return;
+    run_on_main_async(^{ [wv(view) goForward]; });
+}
+void cmp_webview_reload(cmp_webview *view) {
+    if (!view) return;
+    run_on_main_async(^{ [wv(view) reload]; });
+}
+void cmp_webview_stop(cmp_webview *view) {
+    if (!view) return;
+    run_on_main_async(^{ [wv(view) stopLoading]; });
+}
 
 void cmp_webview_eval(cmp_webview *view, const char *script, int request_id) {
-    [view->webView evaluateJavaScript:[NSString stringWithUTF8String:script]
-                    completionHandler:^(id result, NSError *error) {
-                        char payload[64];
-                        snprintf(payload, sizeof(payload), "%d|", request_id);
-                        if (view->cb) view->cb(view->user, "jsresult", payload);
-                    }];
+    if (!view) return;
+    char *script_copy = strdup(script ? script : "");
+    run_on_main_async(^{
+        WKWebView *webView = wv(view);
+        if (!webView) {
+            free(script_copy);
+            return;
+        }
+        NSString *js = [NSString stringWithUTF8String:script_copy] ?: @"";
+        [webView evaluateJavaScript:js
+                  completionHandler:^(id result, NSError *error) {
+                      NSString *payload;
+                      if (error) {
+                          payload = [NSString stringWithFormat:@"%d|E|%@", request_id,
+                                     error.localizedDescription ?: @"eval failed"];
+                      } else {
+                          payload = [NSString stringWithFormat:@"%d|S|%@", request_id, js_result_string(result)];
+                      }
+                      emit_event(view, "jsresult", payload);
+                  }];
+        free(script_copy);
+    });
 }
 
-void cmp_webview_add_js_handler(cmp_webview *view, const char *name) { (void)view; (void)name; }
-void cmp_webview_remove_js_handler(cmp_webview *view, const char *name) { (void)view; (void)name; }
+void cmp_webview_add_js_handler(cmp_webview *view, const char *name) {
+    if (!view || !name) return;
+    char *name_copy = strdup(name);
+    run_on_main_async(^{
+        WKWebView *webView = wv(view);
+        CmpNavDelegate *delegate = del(view);
+        if (webView && delegate && name_copy[0]) {
+            NSString *nsName = [NSString stringWithUTF8String:name_copy];
+            WKUserContentController *controller = webView.configuration.userContentController;
+            [controller removeScriptMessageHandlerForName:nsName];
+            [controller addScriptMessageHandler:delegate name:nsName];
+            WKUserScript *script = [[WKUserScript alloc] initWithSource:handler_script(name_copy)
+                                                         injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
+                                                      forMainFrameOnly:YES];
+            [controller addUserScript:script];
+            [webView evaluateJavaScript:handler_script(name_copy) completionHandler:nil];
+        }
+        free(name_copy);
+    });
+}
+
+void cmp_webview_remove_js_handler(cmp_webview *view, const char *name) {
+    if (!view || !name) return;
+    char *name_copy = strdup(name);
+    run_on_main_async(^{
+        WKWebView *webView = wv(view);
+        if (webView && name_copy[0]) {
+            NSString *nsName = [NSString stringWithUTF8String:name_copy];
+            [webView.configuration.userContentController removeScriptMessageHandlerForName:nsName];
+        }
+        free(name_copy);
+    });
+}
+
+/* Resolve an NSView that can host the WKWebView from JAWT platformInfo. */
+void *cmp_macos_host_view_from_jawt(void *platformInfo, int *host_is_awt_out) {
+    if (host_is_awt_out) *host_is_awt_out = 0;
+    if (!platformInfo) return NULL;
+    id info = (__bridge id)platformInfo;
+    NSView *host = nil;
+    int host_is_awt = 0;
+
+    if ([info isKindOfClass:[NSView class]]) {
+        host = (NSView *)info;
+        host_is_awt = 1;
+    } else if ([info respondsToSelector:@selector(windowLayer)]) {
+        CALayer *windowLayer = [(id<CmpJAWTSurfaceLayers>)info windowLayer];
+        for (CALayer *layer = windowLayer; layer; layer = layer.superlayer) {
+            id delegate = layer.delegate;
+            if (![delegate isKindOfClass:[NSView class]]) continue;
+            NSView *candidate = (NSView *)delegate;
+            const char *cls = class_getName(object_getClass(candidate));
+            if (cls && strstr(cls, "AWT") != NULL) {
+                host = candidate;
+                host_is_awt = 1;
+                break;
+            }
+            if (!host && candidate.window.contentView) {
+                host = candidate.window.contentView;
+            }
+        }
+        if (!host) {
+            CALayer *surfaceLayer = nil;
+            if ([info respondsToSelector:@selector(layer)]) {
+                surfaceLayer = [(id<CmpJAWTSurfaceLayers>)info layer];
+            }
+            NSView *fromSurface = nil;
+            if ([surfaceLayer.delegate isKindOfClass:[NSView class]]) {
+                fromSurface = (NSView *)surfaceLayer.delegate;
+            }
+            if (fromSurface.window.contentView) {
+                host = fromSurface.window.contentView;
+            }
+        }
+    }
+
+    if (host_is_awt_out) *host_is_awt_out = host_is_awt;
+    return host ? (__bridge void *)host : NULL;
+}
+
+void cmp_webview_attach_macos(cmp_webview *view, void *host, int host_is_awt, int x, int y, int w, int h) {
+    if (!view || !host) return;
+    run_on_main_sync(^{
+        WKWebView *webView = wv(view);
+        NSView *hostView = (__bridge NSView *)host;
+        if (!webView || !hostView) return;
+        if (view->hostView) {
+            CFBridgingRelease(view->hostView);
+            view->hostView = NULL;
+        }
+        view->hostView = (void *)CFBridgingRetain(hostView);
+        view->host_is_awt = host_is_awt;
+        view->attached = 1;
+        view->last_x = x;
+        view->last_y = y;
+        view->last_w = w > 0 ? w : 1;
+        view->last_h = h > 0 ? h : 1;
+        [hostView setWantsLayer:YES];
+        [webView removeFromSuperview];
+        [hostView addSubview:webView];
+        apply_frame(view);
+        webView.hidden = NO;
+    });
+}
 
 void cmp_webview_attach_x11(cmp_webview *view, unsigned long parent_xid) {
+    (void)view;
     (void)parent_xid;
-    [view->window orderFront:nil];
 }
 
-void cmp_webview_detach(cmp_webview *view) { [view->window orderOut:nil]; }
+void cmp_webview_detach(cmp_webview *view) {
+    if (!view) return;
+    run_on_main_sync(^{
+        WKWebView *webView = wv(view);
+        view->attached = 0;
+        if (webView) {
+            [webView removeFromSuperview];
+            webView.hidden = YES;
+        }
+        if (view->hostView) {
+            CFBridgingRelease(view->hostView);
+            view->hostView = NULL;
+        }
+    });
+}
 
 void cmp_webview_resize(cmp_webview *view, int width, int height) {
-    [view->webView setFrame:NSMakeRect(0, 0, width, height)];
-    [view->window setContentSize:NSMakeSize(width, height)];
+    if (!view) return;
+    run_on_main_async(^{
+        view->last_w = width > 0 ? width : 1;
+        view->last_h = height > 0 ? height : 1;
+        if (view->attached) apply_frame(view);
+    });
 }
 
-void *cmp_webview_native_handle(cmp_webview *view) { return (__bridge void *)view->webView; }
-const char *cmp_webview_engine_name(void) { return "WKWebView"; }
+void *cmp_webview_native_handle(cmp_webview *view) {
+    return view ? view->webView : NULL;
+}
+
+const char *cmp_webview_engine_name(void) {
+    return "WKWebView";
+}
+
+/* Silence unused helper warning if the compiler is picky about dup_utf8. */
+static void cmp_macos_keep_helpers(void) {
+    (void)dup_utf8;
+}

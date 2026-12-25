@@ -96,6 +96,23 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach 
 
 val nativeOutDir = layout.buildDirectory.dir("native")
 val desktopNativeResources = layout.buildDirectory.dir("generated/nativeResources")
+val defaultPrebuiltNativesDir = layout.buildDirectory.dir("prebuilt-natives")
+val currentOs = org.gradle.internal.os.OperatingSystem.current()
+
+fun resolveJavaHome(): String {
+    val fromEnv = System.getenv("JAVA_HOME")
+    if (!fromEnv.isNullOrBlank()) return fromEnv
+    return System.getProperty("java.home")
+}
+
+fun resolvePrebuiltNativesDir(): File? {
+    val fromProperty = (findProperty("cmpwebview.prebuiltNativesDir") as String?)?.trim().orEmpty()
+    if (fromProperty.isNotEmpty()) {
+        return file(fromProperty)
+    }
+    val fallback = defaultPrebuiltNativesDir.get().asFile
+    return fallback.takeIf { it.isDirectory }
+}
 
 val buildLinuxNativeWebView = tasks.register<Exec>("buildLinuxNativeWebView") {
     group = "native"
@@ -103,13 +120,68 @@ val buildLinuxNativeWebView = tasks.register<Exec>("buildLinuxNativeWebView") {
     val script = layout.projectDirectory.file("native/linux/build.sh")
     inputs.dir(layout.projectDirectory.dir("native"))
     outputs.dir(nativeOutDir)
-    onlyIf { org.gradle.internal.os.OperatingSystem.current().isLinux }
+    onlyIf { currentOs.isLinux }
+    environment("JAVA_HOME", resolveJavaHome())
     commandLine("bash", script.asFile.absolutePath, nativeOutDir.get().asFile.absolutePath)
 }
 
-val copyLinuxNativeWebView = tasks.register<Copy>("copyLinuxNativeWebView") {
-    dependsOn(buildLinuxNativeWebView)
-    from(nativeOutDir)
+val buildMacosNativeWebView = tasks.register<Exec>("buildMacosNativeWebView") {
+    group = "native"
+    description = "Compile the macOS WKWebView JNI shim for the current architecture."
+    val script = layout.projectDirectory.file("native/macos/build.sh")
+    inputs.dir(layout.projectDirectory.dir("native"))
+    outputs.dir(nativeOutDir)
+    onlyIf { currentOs.isMacOsX }
+    environment("JAVA_HOME", resolveJavaHome())
+    commandLine("bash", script.asFile.absolutePath, nativeOutDir.get().asFile.absolutePath)
+}
+
+val buildMacosX64NativeWebView = tasks.register<Exec>("buildMacosX64NativeWebView") {
+    group = "native"
+    description = "Cross-compile the macOS x64 WKWebView JNI shim (used on Apple Silicon CI)."
+    val script = layout.projectDirectory.file("native/macos/build.sh")
+    inputs.dir(layout.projectDirectory.dir("native"))
+    outputs.dir(nativeOutDir)
+    onlyIf {
+        currentOs.isMacOsX &&
+            (findProperty("cmpwebview.macosX64") == "true" ||
+                System.getenv("CMP_WEBVIEW_MAC_X64") == "1")
+    }
+    environment("JAVA_HOME", resolveJavaHome())
+    environment("CMP_WEBVIEW_MAC_ARCH", "x86_64")
+    commandLine("bash", script.asFile.absolutePath, nativeOutDir.get().asFile.absolutePath)
+}
+
+val buildWindowsNativeWebView = tasks.register<Exec>("buildWindowsNativeWebView") {
+    group = "native"
+    description = "Compile the Windows WebView2 JNI shim."
+    val script = layout.projectDirectory.file("native/windows/build.bat")
+    inputs.dir(layout.projectDirectory.dir("native"))
+    outputs.dir(nativeOutDir)
+    onlyIf { currentOs.isWindows }
+    environment("JAVA_HOME", resolveJavaHome())
+    commandLine("cmd", "/c", script.asFile.absolutePath, nativeOutDir.get().asFile.absolutePath)
+}
+
+val copyDesktopNativeWebView = tasks.register<Copy>("copyDesktopNativeWebView") {
+    group = "native"
+    description = "Stage locally built and optional prebuilt desktop native libraries into JAR resources."
+    dependsOn(
+        buildLinuxNativeWebView,
+        buildMacosNativeWebView,
+        buildMacosX64NativeWebView,
+        buildWindowsNativeWebView,
+    )
+    duplicatesStrategy = DuplicatesStrategy.INCLUDE
+    val prebuilt = resolvePrebuiltNativesDir()
+    if (prebuilt != null) {
+        val nestedNative = File(prebuilt, "native")
+        from(if (nestedNative.isDirectory) nestedNative else prebuilt)
+    }
+    from({
+        val dir = nativeOutDir.get().asFile
+        if (dir.exists()) dir else files()
+    })
     into(desktopNativeResources.map { it.dir("native") })
 }
 
@@ -122,7 +194,7 @@ tasks.matching {
         it.name.contains("DesktopProcessResources") ||
         it.name == "compileKotlinDesktop"
 }.configureEach {
-    dependsOn(copyLinuxNativeWebView)
+    dependsOn(copyDesktopNativeWebView)
 }
 
 publishing {
