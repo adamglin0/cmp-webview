@@ -50,7 +50,7 @@ import java.awt.event.MouseEvent
  * later overlay consumed them; those events are forwarded into `WKWebView`. Overlay clicks never
  * enter this path. After a WebView press, native code makes `WKWebView` first responder so
  * keyboard and IME stay in WebKit. A window AWT listener restores the AWT first responder when
- * a press lands outside this surface.
+ * a press is not claimed by this surface, including Compose overlays drawn above the WebView.
  */
 @Composable
 internal fun MacUnderlayWebSurface(
@@ -65,6 +65,7 @@ internal fun MacUnderlayWebSurface(
     val windowSize = LocalWindowInfo.current.containerSize
     var lastBounds by remember(content) { mutableStateOf(HostBounds(0, 0, 0, 0)) }
     var attached by remember(content) { mutableStateOf(false) }
+    val pressClaim = remember(content) { UnderlayPressClaim() }
 
     LaunchedEffect(content, window) {
         if (window == null) {
@@ -86,6 +87,11 @@ internal fun MacUnderlayWebSurface(
             return@LaunchedEffect
         }
         attached = true
+        // Initial layout usually runs before attachUnderlay finishes. Apply the bounds
+        // captured by onGloballyPositioned so WKWebView is not left hidden until resize.
+        if (lastBounds.width > 0 && lastBounds.height > 0) {
+            engine.setUnderlayBounds(lastBounds)
+        }
         bridgeUpdate(engine.bridge)
     }
 
@@ -99,10 +105,14 @@ internal fun MacUnderlayWebSurface(
             if (mouse.component == null) return@AWTEventListener
             val sourceWindow = javax.swing.SwingUtilities.getWindowAncestor(mouse.component) ?: mouse.component as? Window
             if (sourceWindow !== window) return@AWTEventListener
-            // AWT mouse coordinates on macOS are already logical points, matching lastBounds.
-            val point = javax.swing.SwingUtilities.convertPoint(mouse.component, mouse.point, window)
-            if (!contentPointsContain(lastBounds, point.x, point.y)) {
-                engine.setWebViewFocused(false)
+            // Clear the claim first. Compose overlay presses never reach WebSurface
+            // pointerInput, so invokeLater restores AWT/Compose focus unless this
+            // surface actually forwarded the press.
+            pressClaim.claimed = false
+            javax.swing.SwingUtilities.invokeLater {
+                if (shouldRestoreComposeFocus(pressClaim.claimed)) {
+                    engine.setWebViewFocused(false)
+                }
             }
         }
         Toolkit.getDefaultToolkit().addAWTEventListener(listener, AWTEvent.MOUSE_EVENT_MASK)
@@ -118,7 +128,6 @@ internal fun MacUnderlayWebSurface(
     Box(
         modifier = modifier
             .onGloballyPositioned { coordinates ->
-                if (!attached) return@onGloballyPositioned
                 val boundsPx = coordinates.boundsInWindow()
                 val converted = composeWindowRectToContentPoints(
                     leftPx = boundsPx.left,
@@ -132,7 +141,9 @@ internal fun MacUnderlayWebSurface(
                     clipBottomPx = windowSize.height.toFloat(),
                 )
                 lastBounds = converted
-                engine.setUnderlayBounds(converted)
+                if (attached) {
+                    engine.setUnderlayBounds(converted)
+                }
             }
             .drawBehind {
                 // Punch through the Skiko Metal surface. Later Compose siblings paint after this
@@ -145,6 +156,7 @@ internal fun MacUnderlayWebSurface(
                     while (true) {
                         val event = awaitPointerEvent(PointerEventPass.Main)
                         val change = event.changes.firstOrNull() ?: continue
+                        if (change.isConsumed) continue
                         val x = lastBounds.x + (change.position.x / density).toInt()
                         val y = lastBounds.y + (change.position.y / density).toInt()
                         val modifiers = event.keyboardModifiers.toNativeModifierMask()
@@ -175,6 +187,7 @@ internal fun MacUnderlayWebSurface(
                                 } else {
                                     DesktopPointerEventType.DOWN
                                 }
+                                pressClaim.claimed = true
                                 engine.forwardPointer(type, x, y, button = button, modifiers = modifiers)
                                 change.consume()
                             }

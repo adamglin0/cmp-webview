@@ -6,6 +6,7 @@
 #import <objc/runtime.h>
 #import <stdlib.h>
 #import <string.h>
+#import <math.h>
 
 #ifndef JAWT_MACOSX_USE_CALAYER
 #define JAWT_MACOSX_USE_CALAYER 0x80000000
@@ -37,6 +38,11 @@ struct cmp_webview {
     void *metalLayer;    /* CAMetalLayer *, retained */
     void *keyMonitor;    /* NSEvent local monitor, retained */
     int webview_focused;
+    int last_click_count;
+    int last_click_button;
+    double last_click_time;
+    int last_click_x;
+    int last_click_y;
 };
 
 static WKWebView *wv(cmp_webview *view) {
@@ -157,7 +163,9 @@ static void make_metal_layer_transparent(CALayer *layer) {
         metal.opaque = NO;
         CGFloat transparent[] = {0.0, 0.0, 0.0, 0.0};
         CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-        metal.backgroundColor = CGColorCreate(space, transparent);
+        CGColorRef clear = CGColorCreate(space, transparent);
+        metal.backgroundColor = clear;
+        CGColorRelease(clear);
         CGColorSpaceRelease(space);
     }
 }
@@ -838,10 +846,16 @@ int cmp_webview_forward_pointer(
         if (modifiers & 8) flags |= NSEventModifierFlagCommand;
 
         if (type == 4) {
+            /* Compose Desktop scrollDelta is in line units, not pixels. */
+            int32_t pixelDx = (int32_t)lroundf(-dx * 40.0f);
+            int32_t pixelDy = (int32_t)lroundf(-dy * 40.0f);
             CGEventRef cg = CGEventCreateScrollWheelEvent(
-                NULL, kCGScrollEventUnitPixel, 2, (int32_t)(-dy), (int32_t)(-dx));
+                NULL, kCGScrollEventUnitPixel, 2, pixelDy, pixelDx);
             if (!cg) return;
-            CGEventSetLocation(cg, CGPointMake(windowPoint.x, windowPoint.y));
+            NSPoint screenPoint = [window convertPointToScreen:windowPoint];
+            NSScreen *mainScreen = [[NSScreen screens] firstObject] ?: window.screen;
+            CGFloat cgY = mainScreen ? (NSMaxY(mainScreen.frame) - screenPoint.y) : screenPoint.y;
+            CGEventSetLocation(cg, CGPointMake(screenPoint.x, cgY));
             NSEvent *scroll = [NSEvent eventWithCGEvent:cg];
             CFRelease(cg);
             if (scroll) {
@@ -881,7 +895,30 @@ int cmp_webview_forward_pointer(
         }
 
         NSEventType nsType = ns_event_type_for_pointer(type);
-        NSInteger clickCount = (type == 1 || type == 2 || type == 7 || type == 8) ? 1 : 0;
+        NSInteger clickCount = 0;
+        if (type == 1 || type == 7) {
+            int button = (type == 7) ? 1 : 0;
+            double now = NSProcessInfo.processInfo.systemUptime;
+            double interval = [NSEvent doubleClickInterval];
+            int dxClick = x - view->last_click_x;
+            int dyClick = y - view->last_click_y;
+            int closeEnough = (dxClick * dxClick + dyClick * dyClick) <= 16;
+            if (view->last_click_count >= 1 && view->last_click_count < 3 &&
+                view->last_click_button == button &&
+                (now - view->last_click_time) <= interval &&
+                closeEnough) {
+                clickCount = view->last_click_count + 1;
+            } else {
+                clickCount = 1;
+            }
+            view->last_click_count = (int)clickCount;
+            view->last_click_button = button;
+            view->last_click_time = now;
+            view->last_click_x = x;
+            view->last_click_y = y;
+        } else if (type == 2 || type == 8) {
+            clickCount = view->last_click_count > 0 ? view->last_click_count : 1;
+        }
         NSEvent *event = [NSEvent mouseEventWithType:nsType
                                            location:windowPoint
                                       modifierFlags:flags

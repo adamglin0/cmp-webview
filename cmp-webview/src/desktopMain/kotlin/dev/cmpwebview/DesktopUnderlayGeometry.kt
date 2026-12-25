@@ -50,6 +50,50 @@ internal fun contentPointsContain(
     x < bounds.x + bounds.width &&
     y < bounds.y + bounds.height
 
+internal class UnderlayPressClaim {
+    @Volatile
+    var claimed: Boolean = false
+}
+
+/**
+ * Overlay and outside clicks never set [UnderlayPressClaim.claimed], so Compose must take
+ * keyboard focus back from WKWebView after the press is dispatched.
+ */
+internal fun shouldRestoreComposeFocus(webSurfacePressed: Boolean): Boolean = !webSurfacePressed
+
+internal const val COMPOSE_SCROLL_PIXELS_PER_UNIT: Float = 40f
+
+internal fun composeScrollDeltaToPixels(delta: Float): Int =
+    kotlin.math.round(delta * COMPOSE_SCROLL_PIXELS_PER_UNIT).toInt()
+
+internal fun nextUnderlayClickCount(
+    previousCount: Int,
+    previousButton: Int,
+    previousTimeMs: Long,
+    previousX: Int,
+    previousY: Int,
+    button: Int,
+    timeMs: Long,
+    x: Int,
+    y: Int,
+    doubleClickIntervalMs: Long,
+    distanceThresholdPx: Int = 4,
+): Int {
+    val dt = timeMs - previousTimeMs
+    val dx = x - previousX
+    val dy = y - previousY
+    val closeEnough = dx * dx + dy * dy <= distanceThresholdPx * distanceThresholdPx
+    return if (previousCount in 1..2 &&
+        previousButton == button &&
+        dt in 0..doubleClickIntervalMs &&
+        closeEnough
+    ) {
+        previousCount + 1
+    } else {
+        1
+    }
+}
+
 internal object DesktopPointerEventType {
     const val MOVE = 0
     const val DOWN = 1
