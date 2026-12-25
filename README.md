@@ -51,6 +51,19 @@ fun HelpScreen() {
 
 A new `WebSurface` entering composition takes over the same `WebContent` without reloading the page.
 
+### Desktop macOS underlay compositing
+
+On macOS JVM with Skiko Metal, `WebSurface` defaults to WindowServer underlay compositing:
+
+- `WKWebView` is placed beneath a non-opaque `CAMetalLayer`
+- Compose punches a transparent hole over the surface with `BlendMode.Clear`
+- Compose siblings drawn after `WebSurface` (`DropdownMenu`, floating toolbars, `Snackbar`, drawers) appear and receive input above the live page
+- Resize tracks Compose layout in logical points, including Retina density
+
+If Skiko is using Software/OpenGL, Metal transparency cannot be enabled, or underlay attach fails, Desktop falls back to the heavyweight `SwingPanel` host. Opt out with `WebSurface(..., renderMode = DesktopWebRenderMode.Heavyweight)`, `-Dcmp.webview.macos.disableUnderlay=true`, or `CMP_WEBVIEW_MACOS_DISABLE_UNDERLAY=1`.
+
+Linux (WebKitGTK) and Windows (WebView2) keep the existing `SwingPanel` embedding.
+
 ### Android fallback
 
 ```kotlin
@@ -65,7 +78,7 @@ When the installed System WebView APK is too old for `androidx.web`, the library
 ## Maven coordinates
 
 ```
-dev.cmpwebview:cmp-webview:0.1.4
+dev.cmpwebview:cmp-webview:0.2.0
 ```
 
 KMP consumers resolve the root module; Gradle metadata selects the Android, desktop, iOS, JS, or Wasm artifact.
@@ -96,7 +109,7 @@ Dependency:
 
 ```kotlin
 commonMain.dependencies {
-    implementation("dev.cmpwebview:cmp-webview:0.1.4")
+    implementation("dev.cmpwebview:cmp-webview:0.2.0")
 }
 ```
 
@@ -181,7 +194,7 @@ cmp-webview/          KMP library
   src/commonMain      WebContent, WebSurface, retainWebContent, WebFeature
   src/androidMain     androidx.web + WebView fallback
   src/iosMain         WKWebView
-  src/desktopMain     JNI + SwingPanel host
+  src/desktopMain     JNI + macOS underlay / SwingPanel host
   src/webMain         iframe engine
   native/             Linux / macOS / Windows shims
 sample/               Shared Compose sample (desktop, web, iOS)

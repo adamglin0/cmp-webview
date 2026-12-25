@@ -24,6 +24,19 @@ internal object NativeWebViewJni {
     external fun nativeSetBounds(handle: Long, x: Int, y: Int, width: Int, height: Int)
     external fun nativeGetViewHandle(handle: Long): Long
     external fun nativeEngineName(): String
+    external fun nativeAttachUnderlay(handle: Long, awtComponent: java.awt.Component): Boolean
+    external fun nativeUnderlayAvailable(awtComponent: java.awt.Component): Boolean
+    external fun nativeForwardPointer(
+        handle: Long,
+        type: Int,
+        x: Int,
+        y: Int,
+        button: Int,
+        dx: Float,
+        dy: Float,
+        modifiers: Int,
+    ): Boolean
+    external fun nativeSetWebViewFocused(handle: Long, focused: Boolean)
 }
 
 /**
